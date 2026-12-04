@@ -234,8 +234,9 @@ class Worker(QObject):
         'ld_kaiqi_entry': '六道入口开启', 'ld_queding': '试炼式神确定',
         'ld_kaiqi_start': '六道编队开启(x60)', 'ld_xuanze_faqi': '法器随机选择',
         'ld_xuanze_skill': '技能选择', 'ld_map_cuilian': '淬炼之屿',
-        'ld_map_shenmi': '神秘之屿', 'ld_map_aozhan': '鏖战之屿',
-        'ld_map_hundun': '混沌之屿', 'ld_title_shenmi': '神秘之屿返回',
+        'ld_map_shenmi': '神秘之屿', 'ld_map_ningxi': '宁息之屿',
+        'ld_map_aozhan': '鏖战之屿', 'ld_map_hundun': '混沌之屿',
+        'ld_title_shenmi': '神秘之屿返回',
         'ld_putong': '普通怪', 'ld_jingying': '精英怪',
         'ld_tiaozhan': '挑战', 'ld_likai': '离开',
         'ld_jiangli': '获得奖励关闭', 'ld_end_jiangli': '结算奖励',
@@ -243,14 +244,14 @@ class Worker(QObject):
     }
 
     # ============ 六道之门（净佛刹）配置 ============
-    # 优先级：系统/二次确认 > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>鏖战>混沌) > 开局三步
+    # 优先级：系统/二次确认 > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>宁息>鏖战>混沌) > 开局三步
     LIUDAO_TARGETS = [
         'notili', 'jujue', 'queding', 'queren', 'zhunbei',
         'ld_end_jiangli', 'ld_end_ji',
         'ld_jiangli',
         'ld_xuanze_faqi', 'ld_xuanze_skill',
         'ld_likai', 'ld_tiaozhan', 'ld_putong', 'ld_jingying', 'ld_title_shenmi',
-        'ld_map_cuilian', 'ld_map_shenmi', 'ld_map_aozhan', 'ld_map_hundun',
+        'ld_map_cuilian', 'ld_map_shenmi', 'ld_map_ningxi', 'ld_map_aozhan', 'ld_map_hundun',
         'ld_kaiqi_start', 'ld_queding', 'ld_kaiqi_entry',
     ]
 
@@ -481,6 +482,7 @@ class Worker(QObject):
             'ld_xuanze_skill': (0.8, 1.4),
             'ld_map_cuilian': (1.0, 1.6),
             'ld_map_shenmi': (1.0, 1.6),
+            'ld_map_ningxi': (1.0, 1.6),
             'ld_map_aozhan': (1.0, 1.6),
             'ld_map_hundun': (1.0, 1.6),
             'ld_title_shenmi': (0.8, 1.4),

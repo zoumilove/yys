@@ -364,7 +364,13 @@ def main():
             '17_点击挑战.png': 'ld_tiaozhan',
             '18_点击极点俩次.png': 'ld_end_jiangli',
             '19_混沌精英.png': 'ld_jingying',
+            '20_宁息.png': 'ld_map_ningxi',
         }
+        # 校验选岛优先级：淬炼 > 神秘 > 宁息 > 鏖战 > 混沌
+        t_idx = {n: i for i, n in enumerate(Worker.LIUDAO_TARGETS)}
+        assert (t_idx['ld_map_cuilian'] < t_idx['ld_map_shenmi']
+                < t_idx['ld_map_ningxi'] < t_idx['ld_map_aozhan']
+                < t_idx['ld_map_hundun']), '六道选岛优先级顺序错误'
         ld_frames = {}
         for fname, exp in expected_first.items():
             fpath = os.path.join(ld_dir, fname)
