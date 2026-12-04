@@ -238,7 +238,7 @@ class Worker(QObject):
         'ld_map_aozhan': '鏖战之屿', 'ld_map_hundun': '混沌之屿',
         'ld_title_shenmi': '神秘之屿返回',
         'ld_putong': '普通怪', 'ld_jingying': '精英怪',
-        'ld_tiaozhan': '挑战', 'ld_likai': '离开',
+        'ld_tiaozhan': '挑战', 'ld_chongxin_tz': '重新挑战', 'ld_likai': '离开',
         'ld_jiangli': '获得奖励关闭', 'ld_end_jiangli': '结算奖励',
         'ld_end_ji': '结算退出',
     }
@@ -246,7 +246,7 @@ class Worker(QObject):
     # ============ 六道之门（净佛刹）配置 ============
     # 优先级：系统/二次确认 > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>宁息>鏖战>混沌) > 开局三步
     LIUDAO_TARGETS = [
-        'notili', 'jujue', 'queding', 'queren', 'zhunbei',
+        'notili', 'jujue', 'queding', 'queren', 'zhunbei', 'ld_chongxin_tz',
         'ld_end_jiangli', 'ld_end_ji',
         'ld_jiangli',
         'ld_xuanze_faqi', 'ld_xuanze_skill',
@@ -489,6 +489,7 @@ class Worker(QObject):
             'ld_putong': (0.8, 1.4),
             'ld_jingying': (0.8, 1.4),
             'ld_tiaozhan': (4.0, 7.0),
+            'ld_chongxin_tz': (2.5, 4.5),
             'ld_likai': (0.8, 1.4),
             'ld_jiangli': (0.6, 1.0),
             'ld_end_jiangli': (1.2, 2.0),
