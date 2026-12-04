@@ -56,6 +56,10 @@ _imgs_cache = {}              # 游戏模板缓存 {game_name: {name: [img, thr,
 _scale_cache = {}             # (模板名, 目标尺寸) → 最佳缩放比例
 _scale_retry_cd = {}          # 灰度区多尺度重试冷却时间
 PRESS_DURATION = True         # True=swipe模拟按压时长，False=直接tap
+PRESS_MS = (40, 100)          # swipe 按压时长范围（毫秒），真人轻点约 50~100ms
+_raw_fail = {}                # serial → 原始帧截图连续失败次数（≥3 次后该设备回退 PNG）
+_gray_tpl_cache = {}          # id(模板RGB) → (模板RGB引用, 灰度模板)，避免每帧重复转灰度
+_last_verify_frame = {}       # thread_id → click_and_verify 确认生效时的那帧画面（供 wait_gone 复用）
 
 
 def init_thread_variable(nthread):
@@ -350,9 +354,39 @@ def _subprocess_kwargs():
     return {}
 
 
+def _adb_raw_screenshot(serial, invis):
+    """ADB原始帧截图（screencap 不加 -p）：免去设备端 PNG 编码与本地解码，
+    实测 1136x640 下约 120ms，PNG 约 340ms。格式非 RGBA_8888 或长度不符时返回 None"""
+    try:
+        res = subprocess.run([adb_path, '-s', serial, 'exec-out', 'screencap'],
+                             shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             timeout=10, **invis)
+        if res.returncode != 0:
+            return None
+        out = res.stdout
+    except Exception:
+        return None
+    if not out or len(out) < 16:
+        return None
+    w, h, fmt = (int(v) for v in np.frombuffer(out[:12], np.uint32))
+    n = w * h * 4
+    hdr = len(out) - n
+    # 头部：老版本12字节(w,h,format)，Android 9+ 16字节(多 colorspace)；format 1 = RGBA_8888
+    if fmt != 1 or not (0 < w <= 4096 and 0 < h <= 4096) or hdr not in (12, 16):
+        return None
+    rgba = np.frombuffer(out, np.uint8, count=n, offset=hdr).reshape(h, w, 4)
+    return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+
+
 def _adb_screenshot(serial):
-    """ADB截图：优先exec-out（原始PNG字节流，快且无CRLF污染），失败回退shell方式"""
+    """ADB截图：优先原始帧（最快），连续失败3次后回退 exec-out PNG，再回退 shell 方式"""
     invis = _subprocess_kwargs()
+    if _raw_fail.get(serial, 0) < 3:
+        screen = _adb_raw_screenshot(serial, invis)
+        if screen is not None:
+            _raw_fail[serial] = 0
+            return screen
+        _raw_fail[serial] = _raw_fail.get(serial, 0) + 1
     out = b''
     try:
         res = subprocess.run([adb_path, '-s', serial, 'exec-out', 'screencap', '-p'],
@@ -434,12 +468,18 @@ def frame_diff(a, b, roi=None):
     return float(np.count_nonzero(diff > 25)) / diff.size
 
 
+def pop_verify_frame(thread_id):
+    """取出并清空 click_and_verify 最近一次确认生效时的截图（无则返回 None）"""
+    return _last_verify_frame.pop(thread_id, None)
+
+
 def click_and_verify(pos, thread_id, ref, roi=None, timeout=3.0, retries=2,
                      poll=0.25, threshold=0.003, interrupt=None):
     """点击并验证画面变化（点击生效的客观判据）：
     点击后轮询截图与参考帧比对，画面变化即认为生效；超时未变则重新点击。
     interrupt: 可调用对象，返回True时立即中止（用于响应停止按钮）。
     返回True=点击生效，False=超时/被中断。"""
+    _last_verify_frame.pop(thread_id, None)
     for attempt in range(retries + 1):
         if interrupt is not None and interrupt():
             return False
@@ -453,6 +493,7 @@ def click_and_verify(pos, thread_id, ref, roi=None, timeout=3.0, retries=2,
             time.sleep(poll)
             cur = screenshot(thread_id)
             if isinstance(cur, np.ndarray) and frame_diff(ref, cur, roi) >= threshold:
+                _last_verify_frame[thread_id] = cur
                 return True
         if isinstance(cur, np.ndarray):
             ref = cur  # 点击无效：以当前画面为新的参考帧再试
@@ -483,7 +524,12 @@ def _locate_core(target, want_img, treshold, c_name, first_only=False):
     first_only=True 只提取首个峰值（locate_best/first/scores 只用第一个命中，
     跳过多峰值迭代的清零开销）"""
     loc_pos = []
-    want_gray = cv2.cvtColor(want_img, cv2.COLOR_RGB2GRAY)
+    cached = _gray_tpl_cache.get(id(want_img))
+    if cached is not None and cached[0] is want_img:
+        want_gray = cached[1]
+    else:
+        want_gray = cv2.cvtColor(want_img, cv2.COLOR_RGB2GRAY)
+        _gray_tpl_cache[id(want_img)] = (want_img, want_gray)
     # 优先使用缓存的缩放比例（按模板名+屏幕尺寸缓存，避免桌面/ADB不同分辨率互相污染）
     cache_key = (c_name, target.shape)
     scale = _scale_cache.get(cache_key, 1.0)
@@ -769,12 +815,13 @@ def cheat(p, w, h):
     return [int(x), int(y)]
 
 
-def human_delay(lo, hi):
+def human_delay(lo, hi, distract_p=0.03, distract=(1.0, 3.0)):
     """拟人等待：三角分布使多数操作贴近下限（真人手速），
-    少数拖到上限，并有小概率明显迟疑（分心/看手机），替代统计特征明显的均匀分布"""
+    少数拖到上限，并有小概率明显迟疑（分心/看手机），替代统计特征明显的均匀分布。
+    distract_p/distract：迟疑概率与额外时长，可按任务调低以提速"""
     t = random.triangular(lo, hi, lo + (hi - lo) * 0.25)
-    if random.random() < 0.03:
-        t += random.uniform(1.0, 3.0)
+    if distract_p and random.random() < distract_p:
+        t += random.uniform(*distract)
     return t
 
 
@@ -784,9 +831,9 @@ def touch(pos, thread_id):
     if adb_enable[thread_id]:
         invis = _subprocess_kwargs()
         if PRESS_DURATION:
-            # 优先用同起止点的 swipe 模拟真实按压时长（50~150ms）；
+            # 优先用同起止点的 swipe 模拟真实按压时长（PRESS_MS）；
             # 部分模拟器的 input 工具不支持带时长参数，执行失败时回退 tap
-            duration = random.randint(50, 150)
+            duration = random.randint(*PRESS_MS)
             comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "swipe",
                     str(x), str(y), str(x), str(y), str(duration)]
             ok = False

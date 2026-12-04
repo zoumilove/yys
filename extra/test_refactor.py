@@ -590,6 +590,122 @@ def main():
             assert 525 <= mx <= 570 and 215 <= my <= 255, f'中间小怪标记坐标异常: {(mx, my)}'
             ok('混沌精英战开局自动标记最中间小怪校验（仅标 1 次）')
 
+        # 测试R：ADB 原始帧截图头部解析（12 字节老安卓 / 16 字节 Android 9+ / 异常格式回退）
+        def _fake_raw_run(buf):
+            class _R:
+                stdout = buf
+                returncode = 0
+            return lambda *a, **k: _R()
+
+        px = np.zeros((6, 8, 4), dtype=np.uint8)
+        px[:, :, 0] = 10   # R
+        px[:, :, 1] = 20   # G
+        px[:, :, 2] = 30   # B
+        px[:, :, 3] = 255  # A
+        saved_sub_run = action.subprocess.run
+        try:
+            # 12 字节头部
+            hdr12 = np.array([8, 6, 1], dtype=np.uint32).tobytes()
+            action.subprocess.run = _fake_raw_run(hdr12 + px.tobytes())
+            img12 = action._adb_raw_screenshot('emu-test', {})
+            assert img12 is not None and img12.shape == (6, 8, 3)
+            assert tuple(img12[0, 0]) == (30, 20, 10), f'RGBA->BGR 错误: {img12[0, 0]}'
+            # 16 字节头部（含 colorspace）
+            hdr16 = np.array([8, 6, 1, 0], dtype=np.uint32).tobytes()
+            action.subprocess.run = _fake_raw_run(hdr16 + px.tobytes())
+            img16 = action._adb_raw_screenshot('emu-test', {})
+            assert img16 is not None and img16.shape == (6, 8, 3) and np.array_equal(img12, img16)
+            # 非 RGBA_8888 格式 / 截断字节 / 非零退出码应返回 None 以触发 PNG 回退
+            bad_fmt = np.array([8, 6, 2, 0], dtype=np.uint32).tobytes()
+            action.subprocess.run = _fake_raw_run(bad_fmt + px.tobytes())
+            assert action._adb_raw_screenshot('emu-test', {}) is None
+            action.subprocess.run = _fake_raw_run(hdr12 + px.tobytes()[:-4])
+            assert action._adb_raw_screenshot('emu-test', {}) is None
+            action.subprocess.run = _fake_raw_run(hdr16 + px.tobytes()[:-8])
+            assert action._adb_raw_screenshot('emu-test', {}) is None
+            class _FailR:
+                stdout = hdr16 + px.tobytes()
+                returncode = 1
+            action.subprocess.run = lambda *a, **k: _FailR()
+            assert action._adb_raw_screenshot('emu-test', {}) is None
+        finally:
+            action.subprocess.run = saved_sub_run
+        ok('ADB 原始帧截图 12/16 字节头解析与异常回退')
+
+        # 测试S：灰度模板缓存 + click_and_verify 确认帧复用 + wait_gone 零额外截图 + reclick_cd 防连点
+        assert id(tpl) in action._gray_tpl_cache, '模板灰度缓存未生效'
+        # S1: click_and_verify 确认生效时缓存 cur，_wait_gone 复用该帧不再重复截图
+        blank = np.zeros_like(frameA)
+        shot_cnt = {'n': 0}
+        frame_seq = [frameA, blank]  # 第1帧含模板A，点击后确认帧变为全黑(模板A已消失)
+        saved_shot, saved_touch = action.screenshot, action.touch
+        action.screenshot = lambda tid: (shot_cnt.__setitem__('n', shot_cnt['n'] + 1),
+                                         frame_seq[min(shot_cnt['n'] - 1, 1)].copy())[1]
+        action.touch = lambda pos, tid: None
+        try:
+            w_vg = MockWorker(mimgs)
+            fsm_vg = TaskFSM(w_vg)
+            fsm_vg.wait_gone = {'a': 1.0}
+            fsm_vg.click_delay = {'a': (0.01, 0.01)}
+            fsm_vg.distract_p = 0.0
+            fsm_vg.add_state('s', targets=['a'],
+                             on_match=lambda f, n, p, h, w, s: None,
+                             match_mode='order', verify=True,
+                             verify_poll=0.01, verify_timeout=0.5, verify_retries=0,
+                             no_match_sleep=(0.01, 0.01))
+            # 点击一次后第3次 screenshot 停止循环
+            orig_s = action.screenshot
+            def _s_stop(tid):
+                if shot_cnt['n'] >= 2:
+                    w_vg.isRunning = False
+                return orig_s(tid)
+            action.screenshot = _s_stop
+            fsm_vg.run('s', float('inf'))
+        finally:
+            action.screenshot, action.touch = saved_shot, saved_touch
+        # 1次检测截图 + 1次 click_and_verify 确认截图，_wait_gone 复用了确认帧（第3次仅用于进入下轮退出）
+        assert shot_cnt['n'] == 3 and 'a' not in fsm_vg._unconfirmed, (
+            f'wait_gone 未复用确认帧或误判未消失: shots={shot_cnt["n"]}, unc={fsm_vg._unconfirmed}')
+
+        # S2: 按钮点击后未消失 → wait_gone 超时记入 _unconfirmed → reclick_cd 冷却期内拦截重复点击（防离开→唤息误触）
+        lk_clicks = {'n': 0}
+        saved_shot, saved_cav2 = action.screenshot, action.click_and_verify
+        f15 = ld_frames['15_淬炼之屿点击右下角离开.png']
+        action.screenshot = lambda tid: f15.copy()
+        def _cav_stay(pos, tid, ref, **k):
+            lk_clicks['n'] += 1
+            return True
+        action.click_and_verify = _cav_stay
+        try:
+            w_cd = MockWorker(ld_imgs)
+            fsm_cd = TaskFSM(w_cd)
+            fsm_cd.wait_gone = {'ld_likai': 0.04}
+            fsm_cd.reclick_cd = {'ld_likai': 2.0}
+            fsm_cd.click_delay = {'ld_likai': (0.01, 0.01)}
+            fsm_cd.gone_poll = 0.01
+            fsm_cd.distract_p = 0.0
+            fsm_cd.poll_distract_p = 0.0
+            fsm_cd.add_state('s', targets=['ld_likai'], match_mode='order',
+                             verify=True, verify_retries=0, no_match_sleep=(0.01, 0.01))
+            threading.Timer(0.25, lambda: setattr(w_cd, 'isRunning', False)).start()
+            fsm_cd.run('s', float('inf'))
+        finally:
+            action.screenshot, action.click_and_verify = saved_shot, saved_cav2
+        assert lk_clicks['n'] == 1, f'reclick_cd 未拦截未消失按钮连点: clicks={lk_clicks["n"]}'
+        assert 'ld_likai' in fsm_cd._unconfirmed, '未记录未确认消失时间戳'
+        ok('灰度缓存 / wait_gone 确认帧复用 / reclick_cd 防离开连点校验')
+
+        # 测试T：sleep_fast 精细定时与中断响应
+        w_sf = Worker(0)
+        w_sf.isRunning = False
+        assert w_sf.sleep_fast(0.01) is True, '已停止状态 sleep_fast 应立即返回 True'
+        w_sf.isRunning = True
+        t_s0 = time.perf_counter()
+        assert w_sf.sleep_fast(0.06) is False
+        dt_sf = time.perf_counter() - t_s0
+        assert 0.04 <= dt_sf < 0.20, f'sleep_fast(0.06) 时长异常: {dt_sf:.3f}s'
+        ok('sleep_fast 精细定时与停止响应校验')
+
     print(f'\n全部 {len(PASS)} 项测试通过')
 
 
