@@ -58,6 +58,7 @@ _scale_retry_cd = {}          # 灰度区多尺度重试冷却时间
 PRESS_DURATION = True         # True=swipe模拟按压时长，False=直接tap
 PRESS_MS = (40, 100)          # swipe 按压时长范围（毫秒），真人轻点约 50~100ms
 _raw_fail = {}                # serial → 原始帧截图连续失败次数（≥3 次后该设备回退 PNG）
+_sock_fail = {}               # serial → ADB直连Socket连续失败次数（≥3 次后该设备回退 subprocess）
 _gray_tpl_cache = {}          # id(模板RGB) → (模板RGB引用, 灰度模板)，避免每帧重复转灰度
 _last_verify_frame = {}       # thread_id → click_and_verify 确认生效时的那帧画面（供 wait_gone 复用）
 
@@ -285,6 +286,8 @@ def attach_device(thread_id, serial, log=print):
     global scalar, scaling_factor
     devices_tab[thread_id] = serial
     adb_enable[thread_id] = True
+    _raw_fail.pop(serial, None)
+    _sock_fail.pop(serial, None)
     screen = screenshot(thread_id)
     if not isinstance(screen, np.ndarray):
         devices_tab[thread_id] = None
@@ -354,6 +357,84 @@ def _subprocess_kwargs():
     return {}
 
 
+def _adb_server_port():
+    """本地 ADB Server 端口（遵循 ANDROID_ADB_SERVER_PORT，默认 5037）"""
+    try:
+        return int(os.environ.get('ANDROID_ADB_SERVER_PORT', 5037))
+    except (TypeError, ValueError):
+        return 5037
+
+
+def _recv_exact(sock, n):
+    """从 TCP socket 精确读取 n 字节，连接提前关闭返回 None"""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _adb_sock_exchange(serial, service, timeout=5.0):
+    """直连本地 ADB Server 协议执行单次设备服务请求，省去 Windows 下 adb.exe 进程冷启动（~55ms）。
+    通信失败或返回非 OKAY 时返回 None（调用方自动回退 subprocess）"""
+    s = None
+    try:
+        s = socket.create_connection(('127.0.0.1', _adb_server_port()), timeout=timeout)
+        s.settimeout(timeout)
+        for req in (f'host:transport:{serial}', service):
+            payload = req.encode('utf-8')
+            s.sendall(f'{len(payload):04x}'.encode('ascii') + payload)
+            if _recv_exact(s, 4) != b'OKAY':
+                return None
+        chunks = []
+        while True:
+            chunk = s.recv(262144)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b''.join(chunks)
+    except Exception:
+        return None
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _parse_raw_screencap(out, to_rgb=False):
+    """解析 Android screencap 原始帧（12/16 字节头 + RGBA_8888），返回 BGR 或 RGB ndarray；非法返回 None"""
+    if not out or len(out) < 16:
+        return None
+    w, h, fmt = (int(v) for v in np.frombuffer(out[:12], np.uint32))
+    n = w * h * 4
+    hdr = len(out) - n
+    # 头部：老版本12字节(w,h,format)，Android 9+ 16字节(多 colorspace)；format 1 = RGBA_8888
+    if fmt != 1 or not (0 < w <= 4096 and 0 < h <= 4096) or hdr not in (12, 16):
+        return None
+    rgba = np.frombuffer(out, np.uint8, count=n, offset=hdr).reshape(h, w, 4)
+    return cv2.cvtColor(rgba, cv2.COLOR_RGBA2RGB if to_rgb else cv2.COLOR_RGBA2BGR)
+
+
+def _adb_sock_screenshot(serial):
+    """ADB Server 直连原始帧截图（exec:screencap），直接输出 RGB，省去进程启动与二次转色"""
+    out = _adb_sock_exchange(serial, 'exec:screencap', timeout=5.0)
+    return _parse_raw_screencap(out, to_rgb=True)
+
+
+def _adb_sock_shell_rc(serial, cmd, timeout=10.0):
+    """通过 ADB Server 直连执行 shell 命令并校验退出码。
+    返回 True=命令成功(rc==0)，False=命令失败(rc!=0)，None=Socket 通信失败需回退 subprocess"""
+    out = _adb_sock_exchange(serial, f'shell:{cmd};echo __RC:$?', timeout=timeout)
+    if out is None:
+        return None
+    lines = out.replace(b'\r', b'').strip().splitlines()
+    return bool(lines and lines[-1].strip() == b'__RC:0')
+
+
 def _adb_raw_screenshot(serial, invis):
     """ADB原始帧截图（screencap 不加 -p）：免去设备端 PNG 编码与本地解码，
     实测 1136x640 下约 120ms，PNG 约 340ms。格式非 RGBA_8888 或长度不符时返回 None"""
@@ -366,16 +447,7 @@ def _adb_raw_screenshot(serial, invis):
         out = res.stdout
     except Exception:
         return None
-    if not out or len(out) < 16:
-        return None
-    w, h, fmt = (int(v) for v in np.frombuffer(out[:12], np.uint32))
-    n = w * h * 4
-    hdr = len(out) - n
-    # 头部：老版本12字节(w,h,format)，Android 9+ 16字节(多 colorspace)；format 1 = RGBA_8888
-    if fmt != 1 or not (0 < w <= 4096 and 0 < h <= 4096) or hdr not in (12, 16):
-        return None
-    rgba = np.frombuffer(out, np.uint8, count=n, offset=hdr).reshape(h, w, 4)
-    return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+    return _parse_raw_screencap(out, to_rgb=False)
 
 
 def _adb_screenshot(serial):
@@ -417,7 +489,14 @@ def _adb_screenshot(serial):
 def screenshot(thread_id):
     """截取当前线程对应屏幕（ADB或桌面），返回RGB ndarray，失败返回None"""
     if adb_enable[thread_id] and devices_tab[thread_id]:
-        screen = _adb_screenshot(devices_tab[thread_id])
+        serial = devices_tab[thread_id]
+        if _sock_fail.get(serial, 0) < 3:
+            rgb = _adb_sock_screenshot(serial)
+            if rgb is not None:
+                _sock_fail[serial] = 0
+                return rgb
+            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+        screen = _adb_screenshot(serial)
     else:
         global sct_instance
         if sct_instance is None:
@@ -474,10 +553,14 @@ def pop_verify_frame(thread_id):
 
 
 def click_and_verify(pos, thread_id, ref, roi=None, timeout=3.0, retries=2,
-                     poll=0.25, threshold=0.003, interrupt=None):
+                     poll=0.25, threshold=0.003, interrupt=None,
+                     first_poll=None, gone_want=None):
     """点击并验证画面变化（点击生效的客观判据）：
     点击后轮询截图与参考帧比对，画面变化即认为生效；超时未变则重新点击。
     interrupt: 可调用对象，返回True时立即中止（用于响应停止按钮）。
+    first_poll: 首轮验证等待（None 时沿用 poll；ADB 点击本身耗时约 120ms，首轮可显著缩短）。
+    gone_want: 可选局部模板 [img, thr, name, roi]；若按钮在该 ROI 已消失也直接判定生效，
+               配合稍高 threshold 可同时规避 3D 粒子假阳性与暗色弹窗遮罩漏检。
     返回True=点击生效，False=超时/被中断。"""
     _last_verify_frame.pop(thread_id, None)
     for attempt in range(retries + 1):
@@ -487,14 +570,24 @@ def click_and_verify(pos, thread_id, ref, roi=None, timeout=3.0, retries=2,
         # 首次尝试给足超时（覆盖慢加载场景），后续重试减半（尽快完成重试轮次）
         deadline = time.time() + (timeout if attempt == 0 else timeout * 0.5)
         cur = None
+        first = True
         while time.time() < deadline:
             if interrupt is not None and interrupt():
                 return False
-            time.sleep(poll)
+            wait_s = poll if (not first or first_poll is None) else first_poll
+            first = False
+            if wait_s > 0:
+                time.sleep(wait_s)
+            if interrupt is not None and interrupt():
+                return False
             cur = screenshot(thread_id)
-            if isinstance(cur, np.ndarray) and frame_diff(ref, cur, roi) >= threshold:
-                _last_verify_frame[thread_id] = cur
-                return True
+            if isinstance(cur, np.ndarray):
+                changed = frame_diff(ref, cur, roi) >= threshold
+                if not changed and gone_want is not None:
+                    changed = not locate(cur, gone_want, 0, multiscale=False)
+                if changed:
+                    _last_verify_frame[thread_id] = cur
+                    return True
         if isinstance(cur, np.ndarray):
             ref = cur  # 点击无效：以当前画面为新的参考帧再试
     return False
@@ -517,12 +610,12 @@ def _match_scaled(target, want_img, scale):
     return cv2.matchTemplate(target, resized, cv2.TM_CCOEFF_NORMED), scale
 
 
-def _locate_core(target, want_img, treshold, c_name, first_only=False):
+def _locate_core(target, want_img, treshold, c_name, first_only=False, multiscale=True):
     """核心匹配：多尺度灰度区重试 + 峰值迭代提取，
     返回(位置列表[[x,y]...], 最高得分, 实际模板高, 实际模板宽)——后两项为缩放后的尺寸。
     target需为灰度图（灰度匹配速度快3倍，UI按钮靠形状/对比度识别，实测不损失精度）。
     first_only=True 只提取首个峰值（locate_best/first/scores 只用第一个命中，
-    跳过多峰值迭代的清零开销）"""
+    跳过多峰值迭代的清零开销）；multiscale=False 关闭原生分辨率下无意义的 6x 多尺度重试"""
     loc_pos = []
     cached = _gray_tpl_cache.get(id(want_img))
     if cached is not None and cached[0] is want_img:
@@ -532,7 +625,7 @@ def _locate_core(target, want_img, treshold, c_name, first_only=False):
         _gray_tpl_cache[id(want_img)] = (want_img, want_gray)
     # 优先使用缓存的缩放比例（按模板名+屏幕尺寸缓存，避免桌面/ADB不同分辨率互相污染）
     cache_key = (c_name, target.shape)
-    scale = _scale_cache.get(cache_key, 1.0)
+    scale = _scale_cache.get(cache_key, 1.0) if multiscale else 1.0
     h, w = want_img.shape[:2]
     if abs(scale - 1.0) > 1e-3:
         h, w = int(h * scale), int(w * scale)
@@ -548,8 +641,8 @@ def _locate_core(target, want_img, treshold, c_name, first_only=False):
         best = cv2.minMaxLoc(result)[1]
         h, w = want_img.shape[:2]
     # 灰度区（0.4~阈值）：尝试其他缩放比例，应对模拟器缩放漂移
-    # 失败后2秒冷却，避免无匹配画面反复多尺度匹配拖慢循环
-    if treshold > best >= 0.4 and time.time() - _scale_retry_cd.get(cache_key, 0) > 2:
+    # 失败后5秒冷却，避免无匹配画面反复多尺度匹配拖慢循环
+    if multiscale and treshold > best >= 0.4 and time.time() - _scale_retry_cd.get(cache_key, 0) > 5:
         best_scale, best_result, best_score = scale, result, best
         for s in (0.95, 1.05, 0.9, 1.1, 0.85, 1.15):
             if abs(s - scale) < 1e-3:
@@ -603,7 +696,7 @@ def _apply_roi(target, want_img, roi):
     return target[ry:ry + rh, rx:rx + rw], (rx, ry)
 
 
-def locate(target, want, show=bool(0), msg=bool(0)):
+def locate(target, want, show=bool(0), msg=bool(0), multiscale=True):
     """在背景查找目标图片，返回坐标列表[[x,y]...]。want格式: [img, 阈值, 名称, roi?]"""
     loc_pos = []
     want_img, treshold, c_name = want[0], want[1], want[2]
@@ -620,7 +713,7 @@ def locate(target, want, show=bool(0), msg=bool(0)):
 
     work_target, offset = _apply_roi(target, want_img, roi)
     target_gray = cv2.cvtColor(work_target, cv2.COLOR_RGB2GRAY)
-    loc_pos, _, _, _ = _locate_core(target_gray, want_img, treshold, c_name)
+    loc_pos, _, _, _ = _locate_core(target_gray, want_img, treshold, c_name, multiscale=multiscale)
     if offset != (0, 0):
         loc_pos = [[x + offset[0], y + offset[1]] for x, y in loc_pos]
 
@@ -637,7 +730,7 @@ def locate(target, want, show=bool(0), msg=bool(0)):
     return loc_pos
 
 
-def locate_best(target, wants):
+def locate_best(target, wants, multiscale=True):
     """在多个模板中查找得分最高的匹配，返回(name,[x,y],h,w,score)或None
     wants格式: [(name, want), ...]，want为load_imgs中的[img, treshold, c_name, roi?]条目"""
     if target is None or not isinstance(target, np.ndarray):
@@ -653,7 +746,7 @@ def locate_best(target, wants):
         roi = want[3] if len(want) > 3 else None
         work_target, offset = _apply_roi(target_gray, want_img, roi)
         pos, score, h, w = _locate_core(work_target, want_img, want[1], want[2],
-                                        first_only=True)
+                                        first_only=True, multiscale=multiscale)
         if pos and (best is None or score > best[0]):
             best = (score, name, pos[0][0] + offset[0], pos[0][1] + offset[1], h, w)
     if best is None:
@@ -661,7 +754,7 @@ def locate_best(target, wants):
     return best[1], [best[2], best[3]], best[4], best[5], best[0]
 
 
-def locate_ordered(target, wants):
+def locate_ordered(target, wants, multiscale=True):
     """按wants列表顺序返回第一个命中的(name,[x,y],h,w)或None（优先级语义）。
     全模板共享一次灰度转换——order模式逐个调用locate会对同一画面重复转灰度"""
     if target is None or not isinstance(target, np.ndarray):
@@ -676,7 +769,7 @@ def locate_ordered(target, wants):
         roi = want[3] if len(want) > 3 else None
         work_target, offset = _apply_roi(target_gray, want_img, roi)
         pos, _, h, w = _locate_core(work_target, want_img, want[1], want[2],
-                                    first_only=True)
+                                    first_only=True, multiscale=multiscale)
         if pos:
             return name, [pos[0][0] + offset[0], pos[0][1] + offset[1]], h, w
     return None
@@ -828,13 +921,33 @@ def human_delay(lo, hi, distract_p=0.03, distract=(1.0, 3.0)):
 def touch(pos, thread_id):
     """点击屏幕，参数pos为目标坐标"""
     x, y = pos
-    if adb_enable[thread_id]:
+    if adb_enable[thread_id] and devices_tab[thread_id]:
+        serial = devices_tab[thread_id]
+        duration = random.randint(*PRESS_MS) if PRESS_DURATION else None
+        # 优先直连 ADB Server Socket（省去每次 ~55ms adb.exe 进程冷启动）
+        if _sock_fail.get(serial, 0) < 3:
+            if PRESS_DURATION:
+                rc_ok = _adb_sock_shell_rc(serial, f'input swipe {x} {y} {x} {y} {duration}')
+                if rc_ok is True:
+                    _sock_fail[serial] = 0
+                    return
+                if rc_ok is False:
+                    # swipe 不受支持但 Socket 通道正常：同通道回退 tap
+                    _sock_fail[serial] = 0
+                    _adb_sock_shell_rc(serial, f'input tap {x} {y}')
+                    return
+                _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+            else:
+                rc_ok = _adb_sock_shell_rc(serial, f'input tap {x} {y}')
+                if rc_ok is not None:
+                    _sock_fail[serial] = 0
+                    return
+                _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
         invis = _subprocess_kwargs()
         if PRESS_DURATION:
             # 优先用同起止点的 swipe 模拟真实按压时长（PRESS_MS）；
             # 部分模拟器的 input 工具不支持带时长参数，执行失败时回退 tap
-            duration = random.randint(*PRESS_MS)
-            comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "swipe",
+            comm = [adb_path, "-s", serial, "shell", "input", "swipe",
                     str(x), str(y), str(x), str(y), str(duration)]
             ok = False
             try:
@@ -843,14 +956,14 @@ def touch(pos, thread_id):
                 ok = False
             if not ok:
                 # swipe失败（含超时等异常）时回退 tap
-                comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "tap",
+                comm = [adb_path, "-s", serial, "shell", "input", "tap",
                         str(x), str(y)]
                 try:
                     subprocess.run(comm, shell=False, timeout=10, **invis)
                 except Exception:
                     pass
         else:
-            comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "tap",
+            comm = [adb_path, "-s", serial, "shell", "input", "tap",
                     str(x), str(y)]
             try:
                 subprocess.run(comm, shell=False, timeout=10, **invis)

@@ -60,6 +60,11 @@ class TaskFSM:
         self.distract = (1.0, 3.0)
         self.poll_distract_p = 0.03  # 无匹配轮询时的分心概率（高频模式可设 0 消除战斗检测卡顿）
         self.gone_poll = 0.08     # 等待消失轮询间隔
+        self.roi_overrides = {}   # 模板名 → (x,y,w,h)：仅在 1136x640 原生画面下覆盖 ROI（不污染其他模式）
+        self.native_no_multiscale = False  # ADB 原生 1136x640 下关闭 6x 灰度区多尺度重试
+        self.reuse_gone_map = {}  # 刚点完的模板名 → 允许复用消失帧的下一目标集合（或 '*' 表示任意非自身）
+        self._gone_frame = None   # _wait_gone 确认消失时的最后一帧（白名单安全复用，省一次截屏）
+        self._gone_from = None
         self._next_pause = None
         self._last_match_ts = None
 
@@ -69,6 +74,7 @@ class TaskFSM:
                   stuck_limit=None, on_stuck=None, diag_timeout=None,
                   on_no_match=None, on_frame=None,
                   verify_poll=0.25, verify_timeout=3.0, verify_retries=2,
+                  verify_first_poll=None, verify_threshold=0.003,
                   slow_poll_sleep=2.5):
         self.states[name] = {
             'targets': targets, 'on_match': on_match, 'delay': delay,
@@ -80,6 +86,8 @@ class TaskFSM:
             'on_frame': on_frame,
             'verify_poll': verify_poll, 'verify_timeout': verify_timeout,
             'verify_retries': verify_retries,
+            'verify_first_poll': verify_first_poll,
+            'verify_threshold': verify_threshold,
             'slow_poll_sleep': slow_poll_sleep,
         }
 
@@ -95,10 +103,65 @@ class TaskFSM:
             self.worker.message_output(msg)
         raise TaskStopped()
 
+    def _use_multiscale(self, screen):
+        """ADB 原生 1136x640 分辨率且启用 native_no_multiscale 时关闭多尺度重试"""
+        if not self.native_no_multiscale:
+            return True
+        tid = self.worker.thread_id
+        is_adb = (tid is not None and 0 <= tid < len(action.adb_enable)
+                  and action.adb_enable[tid])
+        return not (is_adb and isinstance(screen, np.ndarray)
+                    and screen.shape[:2] == (640, 1136))
+
+    def _want_for(self, name, screen=None):
+        """获取模板条目；1136x640 画面下应用 roi_overrides（不修改共享 imgs 原条目）"""
+        tpl = self.worker.imgs.get(name)
+        if tpl is None:
+            return None
+        if (self.roi_overrides and name in self.roi_overrides
+                and isinstance(screen, np.ndarray) and screen.shape[:2] == (640, 1136)):
+            return [tpl[0], tpl[1], tpl[2], self.roi_overrides[name]]
+        return tpl
+
+    def _gone_want(self, name, pts, shape):
+        """构造仅在原位置 pts 附近检测模板 name 是否消失的局部 want（贴边自动向内补齐模板尺寸）"""
+        tpl = self.worker.imgs.get(name)
+        if tpl is None or pts is None or shape is None:
+            return None
+        th, tw = tpl[0].shape[:2]
+        sh, sw = shape[:2]
+        pad_x = tw // 2 + 20
+        pad_y = th // 2 + 20
+        px, py = int(pts[0]), int(pts[1])
+        x0 = max(0, px - pad_x)
+        y0 = max(0, py - pad_y)
+        x1 = min(sw, px + pad_x)
+        y1 = min(sh, py + pad_y)
+        # 贴边时向内补齐模板尺寸，避免 _apply_roi 因 ROI 小于模板回退全图匹配
+        if x1 - x0 < tw:
+            x0 = max(0, x1 - tw)
+            x1 = min(sw, x0 + tw)
+        if y1 - y0 < th:
+            y0 = max(0, y1 - th)
+            y1 = min(sh, y0 + th)
+        return [tpl[0], tpl[1], tpl[2], (x0, y0, x1 - x0, y1 - y0)]
+
+    def mark_clicked(self, name):
+        """记录点击成功并清理其他按钮残留的未确认冷却，避免跨界面误锁"""
+        self.stuck_fails = 0
+        self.last_fail = None
+        self.last_click = name
+        if self._unconfirmed:
+            for k in list(self._unconfirmed):
+                if k != name:
+                    self._unconfirmed.pop(k, None)
+
     def after_click(self, tpl_name, pts, w, h, delay_key=None, default_delay=(0.3, 0.7)):
         """点击生效后的统一收尾：按 wait_gone 等待按钮消失 → 拟人短缓冲。
         返回 True 表示任务已停止。"""
         first_frame = action.pop_verify_frame(self.worker.thread_id)
+        self._gone_frame = None
+        self._gone_from = None
         timeout = self.wait_gone.get(tpl_name)
         if timeout and pts is not None:
             gone = self._wait_gone(tpl_name, pts, timeout, first_frame=first_frame)
@@ -106,8 +169,13 @@ class TaskFSM:
                 return True
             if gone:
                 self._unconfirmed.pop(tpl_name, None)
+                if tpl_name not in self.reuse_gone_map:
+                    self._gone_frame = None
+                    self._gone_from = None
             else:
                 self._unconfirmed[tpl_name] = time.time()
+                self._gone_frame = None
+                self._gone_from = None
         dlo, dhi = self.click_delay.get(delay_key or tpl_name, default_delay)
         return self.worker.sleep_fast(action.human_delay(dlo, dhi, self.distract_p, self.distract))
 
@@ -115,13 +183,8 @@ class TaskFSM:
         """轮询截图直到模板 name 在原位置(pts 周围)不再命中。
         优先复用 click_and_verify 已截取的确认帧，按钮已消失时零额外截图开销。
         返回 True=已消失，False=超时仍在，None=任务停止"""
-        tpl = self.worker.imgs.get(name)
-        if tpl is None:
+        if self.worker.imgs.get(name) is None:
             return True
-        th, tw = tpl[0].shape[:2]
-        pad_x = tw // 2 + 20
-        pad_y = th // 2 + 20
-        px, py = int(pts[0]), int(pts[1])
         deadline = time.time() + timeout
         screen = first_frame
         while True:
@@ -130,20 +193,10 @@ class TaskFSM:
             if not isinstance(screen, np.ndarray):
                 screen = action.screenshot(self.worker.thread_id)
             if isinstance(screen, np.ndarray):
-                sh, sw = screen.shape[:2]
-                x0 = max(0, px - pad_x)
-                y0 = max(0, py - pad_y)
-                x1 = min(sw, px + pad_x)
-                y1 = min(sh, py + pad_y)
-                # 贴边时向内补齐模板尺寸，避免 _apply_roi 因 ROI 小于模板回退全图匹配
-                if x1 - x0 < tw:
-                    x0 = max(0, x1 - tw)
-                    x1 = min(sw, x0 + tw)
-                if y1 - y0 < th:
-                    y0 = max(0, y1 - th)
-                    y1 = min(sh, y0 + th)
-                want = [tpl[0], tpl[1], tpl[2], (x0, y0, x1 - x0, y1 - y0)]
-                if not action.locate(screen, want, 0):
+                want = self._gone_want(name, pts, screen.shape)
+                if want is None or not action.locate(screen, want, 0, multiscale=False):
+                    self._gone_frame = screen
+                    self._gone_from = name
                     return True
             screen = None
             if time.time() >= deadline:
@@ -179,12 +232,13 @@ class TaskFSM:
 
     def _match(self, screen, names, mode):
         """按模式匹配：'order' 按顺序取首个命中，'best' 取最高分"""
-        wants = [(n, self.worker.imgs[n]) for n in names if n in self.worker.imgs]
+        wants = [(n, w) for n in names if (w := self._want_for(n, screen)) is not None]
+        ms = self._use_multiscale(screen)
         if mode == 'order':
             # 共享一次灰度转换，按列表优先级取首个命中
-            hit = action.locate_ordered(screen, wants)
+            hit = action.locate_ordered(screen, wants, multiscale=ms)
             return (hit[0], hit[1], hit[2], hit[3], None) if hit else None
-        return action.locate_best(screen, wants)
+        return action.locate_best(screen, wants, multiscale=ms)
 
     def _loop(self, initial, cishu_max):
         self.goto(initial)
@@ -194,19 +248,43 @@ class TaskFSM:
         diag_done = False
         while self.worker.isRunning:
             st = self.states[self.state]
-            screen = action.screenshot(self.worker.thread_id)
-            if not isinstance(screen, np.ndarray):
-                self.worker.message_output('截图失败，等待重试')
-                if self.worker.sleep_fast(0.5):
-                    return
-                continue
-            # 帧钩子：按画面内容强制切换状态（如探索的地图/菜单判定）
-            if st['on_frame'] is not None:
-                new_state = st['on_frame'](self, screen)
-                if new_state and new_state in self.states:
-                    self.state = new_state
-                    st = self.states[new_state]
-            best = self._match(screen, st['targets'], st['match_mode'])
+            reused = False
+            screen = None
+            best = None
+            # 白名单安全复用 _wait_gone 最终帧：仅当允许的下一目标已出现时跳过截屏，无副作用
+            if self._gone_frame is not None:
+                cand = self._gone_frame
+                from_name = self._gone_from
+                self._gone_frame = None
+                self._gone_from = None
+                allowed = self.reuse_gone_map.get(from_name)
+                if allowed:
+                    cand_hit = self._match(cand, st['targets'], st['match_mode'])
+                    if (cand_hit is not None and cand_hit[0] != from_name
+                            and (allowed == '*' or cand_hit[0] in allowed)):
+                        screen = cand
+                        if st['on_frame'] is not None:
+                            new_state = st['on_frame'](self, screen)
+                            if new_state and new_state in self.states:
+                                self.state = new_state
+                                st = self.states[new_state]
+                                cand_hit = self._match(screen, st['targets'], st['match_mode'])
+                        best = cand_hit
+                        reused = best is not None
+            if not reused:
+                screen = action.screenshot(self.worker.thread_id)
+                if not isinstance(screen, np.ndarray):
+                    self.worker.message_output('截图失败，等待重试')
+                    if self.worker.sleep_fast(0.5):
+                        return
+                    continue
+                # 帧钩子：按画面内容强制切换状态（如探索的地图/菜单判定、六道战斗快路径）
+                if st['on_frame'] is not None:
+                    new_state = st['on_frame'](self, screen)
+                    if new_state and new_state in self.states:
+                        self.state = new_state
+                        st = self.states[new_state]
+                best = self._match(screen, st['targets'], st['match_mode'])
             if best is not None:
                 name, pts, h, w, score = best
                 now = time.time()
@@ -243,11 +321,13 @@ class TaskFSM:
                     rx = max(0, pts[0] - w // 2 - 20)
                     ry = max(0, pts[1] - h // 2 - 20)
                     roi = (rx, ry, w + 40, h + 40)
+                    gw = self._gone_want(name, pts, screen.shape) if name in self.wait_gone else None
                     ok = action.click_and_verify(
                         xy, self.worker.thread_id, screen, roi=roi,
                         timeout=st['verify_timeout'], retries=st['verify_retries'],
-                        poll=st['verify_poll'],
-                        interrupt=lambda: not self.worker.isRunning)
+                        poll=st['verify_poll'], threshold=st['verify_threshold'],
+                        interrupt=lambda: not self.worker.isRunning,
+                        first_poll=st['verify_first_poll'], gone_want=gw)
                     if not self.worker.isRunning:
                         return
                     if not ok:
@@ -264,9 +344,7 @@ class TaskFSM:
                         continue
                 else:
                     action.touch(xy, self.worker.thread_id)
-                self.stuck_fails = 0
-                self.last_fail = None
-                self.last_click = name
+                self.mark_clicked(name)
                 if self.after_click(name, pts, w, h, default_delay=st['delay']):
                     return
             else:
@@ -338,7 +416,7 @@ class Worker(QObject):
         'ld_end_jiangli', 'ld_end_ji',
         'ld_jiangli',
         'ld_xuanze_faqi', 'ld_xuanze_skill',
-        'ld_likai', 'ld_tiaozhan', 'ld_putong', 'ld_jingying', 'ld_title_shenmi',
+        'ld_likai', 'ld_tiaozhan', 'ld_jingying', 'ld_putong', 'ld_title_shenmi',
         'ld_map_cuilian', 'ld_map_shenmi', 'ld_map_ningxi', 'ld_map_aozhan', 'ld_map_hundun',
         'ld_kaiqi_start', 'ld_queding', 'ld_kaiqi_entry',
         'zhunbei',
@@ -570,58 +648,77 @@ class Worker(QObject):
     # 六道之门（净佛刹）自动刷本
     def liudaofunc(self):
         fsm = self._new_fsm()
-        # 提速节拍：点击生效后先等待按钮在原位消失（wait_gone），再加短缓冲（click_delay）。
-        # 消失即继续比长固定等待快，且淡出残影未消失前绝不会再点——
-        # 右下角重叠按钮（离开/唤息、开启/确定）仍保留稍长的缓冲
+        # 提速节拍：点击生效后先等待按钮在原位消失（wait_gone），再加紧凑缓冲（click_delay）。
+        # 非重叠按钮确认消失后即可快速衔接，右下角重叠敏感按钮（离开/唤息、开启/确定）保留更稳的缓冲
         fsm.click_delay = {
-            'ld_kaiqi_entry': (0.25, 0.45),
-            'ld_queding': (0.25, 0.45),
-            'ld_kaiqi_start': (0.35, 0.55),
-            'ld_xuanze_faqi': (0.15, 0.30),
-            'ld_xuanze_skill': (0.15, 0.30),
-            'ld_map_cuilian': (0.20, 0.38),
-            'ld_map_shenmi': (0.20, 0.38),
-            'ld_map_ningxi': (0.20, 0.38),
-            'ld_map_aozhan': (0.20, 0.38),
-            'ld_map_hundun': (0.20, 0.38),
-            'ld_title_shenmi': (0.20, 0.38),
-            'ld_putong': (0.20, 0.35),
-            'ld_jingying': (0.20, 0.35),
-            'ld_tiaozhan': (0.40, 0.65),
-            'ld_tiaozhan_elite': (0.15, 0.30),
-            'ld_chongxin_tz': (0.40, 0.65),
-            'ld_likai': (0.40, 0.65),
-            'ld_huanxi_popup': (0.25, 0.45),
-            'ld_popup_queren': (0.20, 0.35),
-            'ld_jiangli': (0.15, 0.30),
-            'ld_end_jiangli': (0.20, 0.35),
-            'ld_end_ji': (0.25, 0.45),
-            'zhunbei': (0.30, 0.50),
+            'ld_kaiqi_entry': (0.18, 0.28),
+            'ld_queding': (0.18, 0.28),
+            'ld_kaiqi_start': (0.20, 0.32),
+            'ld_xuanze_faqi': (0.05, 0.12),
+            'ld_xuanze_skill': (0.05, 0.12),
+            'ld_map_cuilian': (0.08, 0.15),
+            'ld_map_shenmi': (0.08, 0.15),
+            'ld_map_ningxi': (0.08, 0.15),
+            'ld_map_aozhan': (0.08, 0.15),
+            'ld_map_hundun': (0.08, 0.15),
+            'ld_title_shenmi': (0.08, 0.15),
+            'ld_putong': (0.05, 0.12),
+            'ld_jingying': (0.05, 0.12),
+            'ld_tiaozhan': (0.15, 0.25),
+            'ld_tiaozhan_mark': (0.10, 0.18),
+            'ld_chongxin_tz': (0.15, 0.25),
+            'ld_likai': (0.20, 0.32),
+            'ld_huanxi_popup': (0.10, 0.18),
+            'ld_popup_queren': (0.08, 0.15),
+            'ld_jiangli': (0.05, 0.12),
+            'ld_end_jiangli': (0.05, 0.12),
+            'ld_end_ji': (0.10, 0.18),
+            'zhunbei': (0.15, 0.25),
         }
-        # 点击后等待按钮在原位消失的超时（秒）
+        # 点击后等待按钮在原位消失的超时（秒）：配合融合验证，避免未生效时无谓空等 3 秒
         fsm.wait_gone = {
-            'ld_kaiqi_entry': 2.0, 'ld_queding': 2.0, 'ld_kaiqi_start': 2.5,
-            'ld_xuanze_faqi': 1.5, 'ld_xuanze_skill': 1.5,
-            'ld_map_cuilian': 2.0, 'ld_map_shenmi': 2.0, 'ld_map_ningxi': 2.0,
-            'ld_map_aozhan': 2.0, 'ld_map_hundun': 2.0,
-            'ld_title_shenmi': 2.0, 'ld_putong': 1.5, 'ld_jingying': 1.5,
-            'ld_tiaozhan': 3.0, 'ld_chongxin_tz': 3.0, 'ld_likai': 3.0,
-            'ld_huanxi_popup': 1.5, 'ld_popup_queren': 1.5,
-            'ld_jiangli': 1.5, 'ld_end_jiangli': 1.5, 'ld_end_ji': 2.0,
+            'ld_kaiqi_entry': 1.5, 'ld_queding': 1.5, 'ld_kaiqi_start': 1.8,
+            'ld_xuanze_faqi': 1.2, 'ld_xuanze_skill': 1.2,
+            'ld_map_cuilian': 1.5, 'ld_map_shenmi': 1.5, 'ld_map_ningxi': 1.5,
+            'ld_map_aozhan': 1.5, 'ld_map_hundun': 1.5,
+            'ld_title_shenmi': 1.5, 'ld_putong': 1.2, 'ld_jingying': 1.2,
+            'ld_tiaozhan': 1.8, 'ld_chongxin_tz': 1.8, 'ld_likai': 1.8,
+            'ld_huanxi_popup': 1.2, 'ld_popup_queren': 1.2,
+            'ld_jiangli': 1.2, 'ld_end_jiangli': 1.2, 'ld_end_ji': 1.5,
         }
-        # 未确认消失时禁止重戳的冷却：离开与唤息、开启与确定位置重叠
-        fsm.reclick_cd = {'ld_likai': 3.0, 'ld_kaiqi_entry': 2.0, 'ld_queding': 2.0,
-                          'ld_kaiqi_start': 2.0, 'ld_tiaozhan': 2.5, 'ld_chongxin_tz': 2.5}
+        # 未确认消失时禁止重戳的冷却：仅针对位置重叠风险按钮（离开/唤息、开局右下三步）
+        fsm.reclick_cd = {
+            'ld_likai': 2.0, 'ld_kaiqi_entry': 1.2,
+            'ld_queding': 1.2, 'ld_kaiqi_start': 1.5,
+        }
+        # 六道专属 ROI 覆盖（仅 1136x640 原生画面生效，不影响御魂/探索等其他模式）
+        fsm.roi_overrides = {
+            'zhunbei': (850, 400, 286, 240),
+            'notili': (250, 120, 640, 400),
+            'jujue': (500, 200, 500, 360),
+        }
+        fsm.native_no_multiscale = True
+        # 消失帧安全复用白名单：仅对绝无位置重叠风险的瞬切过渡复用 _wait_gone 最终帧（省 1 次截屏）
+        fsm.reuse_gone_map = {
+            'ld_putong': {'ld_tiaozhan'},
+            'ld_jingying': {'ld_tiaozhan'},
+            'ld_end_jiangli': {'ld_end_ji'},
+            'ld_xuanze_faqi': {'ld_xuanze_skill'},
+            'ld_jiangli': '*',
+            'ld_xuanze_skill': '*',
+            'ld_huanxi_popup': '*',
+            'ld_popup_queren': '*',
+        }
         # 六道节奏紧凑：点击后分心长停顿降为 1% 且更短，无匹配轮询不额外分心（消除战斗结束检测卡顿）
         fsm.distract_p = 0.01
         fsm.distract = (0.5, 1.5)
         fsm.poll_distract_p = 0.0
         fsm._screen = None
-        # 混沌精英战标记状态：命中精英怪 → 点挑战进战 → 检测到左下角“自动”后点击最中间小怪标红标
-        fsm.pending_elite = False
-        fsm.in_elite_battle = False
+        # 混沌精英与鏖战小怪开局标记状态：命中怪物 → 点挑战进战 → 检测到战斗图标后点击最中间小怪标红标（关底Boss不标）
+        fsm.pending_mark = ''
+        fsm.in_mark_battle = ''
         fsm.need_mark_mid = False
-        ELITE_MID_POS = (548, 235)  # 混沌精英战前排最中间小怪胸口（避开后排主怪与我方中位）
+        MID_MOB_POS = (548, 235)  # 敌方前排最中间小怪胸口（避开后排主怪与我方中位）
         # 单轮耗时统计
         fsm.round_start_ts = None
         fsm.round_done = 0
@@ -660,10 +757,10 @@ class Worker(QObject):
 
         def _monster_click_and_roi(tag_pos):
             """由名牌顶端“普通/精英”坐标推算怪物本体点击位，并返回静态名牌文字局部 ROI。
-            名牌始终挂在怪物模型左上方，往右下偏移 (+75, +85) 落在怪物胸腹热区，
+            名牌始终挂在怪物模型左上方，往右下偏移 (+85, +85) 落在怪物胸腹中心，
             验证区域仍监控相对静止的名牌顶端，避免被怪物自身呼吸晃动误判生效。"""
             tx, ty = int(tag_pos[0]), int(tag_pos[1])
-            body = (min(1060, tx + 75), min(520, ty + 85))
+            body = (min(1060, tx + 85), min(520, ty + 85))
             tag_roi = (max(0, tx - 25), max(0, ty - 25), 50, 50)
             return body, tag_roi
 
@@ -683,10 +780,13 @@ class Worker(QObject):
                     rx = max(0, int(pos[0]) - w // 2 - 20)
                     ry = max(0, int(pos[1]) - h // 2 - 20)
                     roi = (rx, ry, w + 40, h + 40)
+                gw = (f._gone_want(gone[0], gone[1], f._screen.shape)
+                      if gone is not None and isinstance(f._screen, np.ndarray) else None)
                 ok = action.click_and_verify(
                     xy, f.worker.thread_id, f._screen, roi=roi,
-                    timeout=2.0, retries=0, poll=0.10,
-                    interrupt=lambda: not f.worker.isRunning)
+                    timeout=1.5, retries=0, poll=0.10, threshold=0.03,
+                    interrupt=lambda: not f.worker.isRunning,
+                    first_poll=0.02, gone_want=gw)
                 if not f.worker.isRunning:
                     f.stop()
                 if not ok:
@@ -704,41 +804,59 @@ class Worker(QObject):
                     return False
             else:
                 action.touch(xy, f.worker.thread_id)
-            f.stuck_fails = 0
-            f.last_fail = None
-            f.last_click = name
             g_name, g_pts, g_w, g_h = gone if gone is not None else (name, None, 0, 0)
-            if f.after_click(g_name, g_pts, g_w, g_h, delay_key=name, default_delay=(0.4, 0.6)):
+            f.mark_clicked(g_name)
+            if f.after_click(g_name, g_pts, g_w, g_h, delay_key=name, default_delay=(0.2, 0.35)):
                 f.stop()
             return True
 
+        def _is_in_battle(f, screen):
+            ms = f._use_multiscale(screen)
+            for k in ('ld_battle_ret', 'ld_battle_auto'):
+                t = f._want_for(k, screen)
+                if t is not None and action.locate(screen, t, 0, multiscale=ms):
+                    return True
+            return False
+
         def on_frame(f, screen):
             f._screen = screen
-            # 混沌精英战开局标记：检测到左下角“自动”按钮即说明战斗画面已加载，立即点击最中间小怪 1 次标红标
-            if f.need_mark_mid:
-                auto_tpl = f.worker.imgs.get('ld_battle_auto')
-                if auto_tpl is not None and action.locate(screen, auto_tpl, 0):
-                    if f.worker.sleep_fast(0.15):
+            ms = f._use_multiscale(screen)
+            # 战斗快路径：命中跨皮肤左上角返回箭头（或兜底自动图标）时切入轻量 battle 状态，
+            # 跳过 20+ 个非战斗模板扫描；战斗结束当帧切回 main 无缝接管结算/选技能
+            if _is_in_battle(f, screen):
+                if f.need_mark_mid:
+                    # 防悬赏封印(jujue)吞点、避开未锁阵容(zhunbei)阶段
+                    for guard_k in ('jujue', 'zhunbei'):
+                        gt = f._want_for(guard_k, screen)
+                        if gt is not None and action.locate(screen, gt, 0, multiscale=ms):
+                            return 'battle'
+                    if f.worker.sleep_fast(0.65):
                         f.stop()
-                    xy = action.cheat(ELITE_MID_POS, 20, 14)
+                    xy = action.cheat(MID_MOB_POS, 20, 14)
                     action.touch(xy, f.worker.thread_id)
                     f.need_mark_mid = False
-                    f.worker.message_output(f'混沌精英战：标记最中间小怪 {xy}')
+                    f.worker.message_output(f'{f.in_mark_battle or "战斗"}：标记最中间小怪 {xy}')
+                return 'battle'
+            if f.state == 'battle':
+                return 'main'
+            return None
 
         def on_match(f, name, pts, h, w, score):
+            ms = f._use_multiscale(f._screen)
             if f.slow_poll:
                 f.worker.message_output('战斗结束，恢复检测')
-            # 非战斗/非精英过渡界面出现时，重置混沌精英战标记上下文
+            # 非战斗/非选怪过渡界面出现时，重置开局标中间小怪上下文（避免串到关底Boss）
             if name not in ('ld_jingying', 'ld_putong', 'ld_tiaozhan', 'ld_chongxin_tz',
                             'zhunbei', 'jujue', 'queding', 'queren', 'ld_popup_queren'):
-                f.pending_elite = False
-                f.in_elite_battle = False
+                f.pending_mark = ''
+                f.in_mark_battle = ''
                 f.need_mark_mid = False
             # 1. 体力不足双帧复核
             if name == 'notili':
                 screen2 = action.screenshot(f.worker.thread_id)
-                pts2 = (action.locate(screen2, f.worker.imgs['notili'], 0)
-                        if isinstance(screen2, np.ndarray) else [])
+                nt_tpl = f._want_for('notili', screen2)
+                pts2 = (action.locate(screen2, nt_tpl, 0, multiscale=f._use_multiscale(screen2))
+                        if isinstance(screen2, np.ndarray) and nt_tpl is not None else [])
                 if pts2:
                     f.worker.message_output('体力不足，六道之门脚本停止')
                     action.alarm(2)
@@ -769,7 +887,7 @@ class Worker(QObject):
 
             # 4. 法器三选一（04）：仅在 1 号与 3 号之间随机选
             if name == 'ld_xuanze_faqi':
-                all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_faqi'], 0)
+                all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_faqi'], 0, multiscale=ms)
                 pick = _pick_first_or_third(all_pts, pts)
                 btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)
                 f.worker.message_output(f'法器(1/3随机)选择：{pick}（共{len(all_pts) or 1}项）')
@@ -779,7 +897,7 @@ class Worker(QObject):
 
             # 5. 技能选择：4项（或最右x>=880，战后万相之赐）点最右侧；3项（开局技能）仅在 1/3 号随机选
             if name == 'ld_xuanze_skill':
-                all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_skill'], 0)
+                all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_skill'], 0, multiscale=ms)
                 if not all_pts:
                     all_pts = [pts]
                 rightmost = max(all_pts, key=lambda p: p[0])
@@ -794,83 +912,102 @@ class Worker(QObject):
                              gone=(name, pick, w, h))
                 return True
 
-            # 6. 选怪分流：混沌之屿有精英怪优先打精英；鏖战之屿打最右侧普通怪
+            # 6. 选怪分流：LIUDAO_TARGETS 已保证 ld_jingying 优先于 ld_putong；鏖战之屿打最右侧普通怪
             if name == 'ld_putong':
-                title_hd = f.worker.imgs.get('ld_title_hundun')
-                jy_tpl = f.worker.imgs.get('ld_jingying')
-                if title_hd is not None and jy_tpl is not None and action.locate(f._screen, title_hd, 0):
-                    jy_pts = action.locate(f._screen, jy_tpl, 0)
-                    if jy_pts:
-                        pick = jy_pts[0]
-                        body, tag_roi = _monster_click_and_roi(pick)
-                        f.worker.message_output(f'混沌之屿优先点击精英怪：标签{pick} → 本体{body}')
-                        if custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi,
-                                        gone=('ld_jingying', pick, 36, 38)):
-                            f.pending_elite = True
-                        return True
-                all_pts = action.locate(f._screen, f.worker.imgs['ld_putong'], 0)
+                all_pts = action.locate(f._screen, f.worker.imgs['ld_putong'], 0, multiscale=ms)
                 if not all_pts:
                     all_pts = [pts]
                 # 防进岛动画抢跑：若仅检出 1 只且坐标偏左（x < 520），短暂等待后再截一帧复查，
-                # 避免右侧普通怪标签尚未淡入、瞬时粒子遮挡、或切入挑战页过渡帧时误点左侧小怪
+                # 避免右侧普通怪/精英怪标签尚未淡入、瞬时粒子遮挡、或切入挑战页过渡帧时误点左侧小怪
                 if len(all_pts) == 1 and all_pts[0][0] < 520:
-                    if f.worker.sleep_fast(0.45):
+                    if f.worker.sleep_fast(0.28):
                         f.stop()
                     screen2 = action.screenshot(f.worker.thread_id)
                     if isinstance(screen2, np.ndarray):
                         f._screen = screen2
+                        ms2 = f._use_multiscale(screen2)
                         # 若已切入挑战页或出现离开按钮，立即交还主循环走高优先级分支
                         for hi_name in ('ld_tiaozhan', 'ld_likai'):
                             hi_tpl = f.worker.imgs.get(hi_name)
-                            if hi_tpl is not None and action.locate(screen2, hi_tpl, 0):
+                            if hi_tpl is not None and action.locate(screen2, hi_tpl, 0, multiscale=ms2):
                                 return True
-                        if title_hd is not None and jy_tpl is not None and action.locate(screen2, title_hd, 0):
-                            jy_pts = action.locate(screen2, jy_tpl, 0)
+                        title_hd = f.worker.imgs.get('ld_title_hundun')
+                        jy_tpl = f.worker.imgs.get('ld_jingying')
+                        if (title_hd is not None and jy_tpl is not None
+                                and action.locate(screen2, title_hd, 0, multiscale=ms2)):
+                            jy_pts = action.locate(screen2, jy_tpl, 0, multiscale=ms2)
                             if jy_pts:
                                 pick = jy_pts[0]
                                 body, tag_roi = _monster_click_and_roi(pick)
                                 f.worker.message_output(f'混沌之屿复查命中精英怪：标签{pick} → 本体{body}')
                                 if custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi,
                                                 gone=('ld_jingying', pick, 36, 38)):
-                                    f.pending_elite = True
+                                    f.pending_mark = '混沌精英战'
                                 return True
-                        pts2 = action.locate(screen2, f.worker.imgs['ld_putong'], 0)
+                        pts2 = action.locate(screen2, f.worker.imgs['ld_putong'], 0, multiscale=ms2)
                         if not pts2:
                             return True
                         all_pts = pts2
                 pick = max(all_pts, key=lambda p: p[0])
                 body, tag_roi = _monster_click_and_roi(pick)
-                f.pending_elite = False
-                f.in_elite_battle = False
+                f.pending_mark = ''
+                f.in_mark_battle = ''
                 f.need_mark_mid = False
                 f.worker.message_output(f'点击最右侧普通怪：标签{pick} → 本体{body}（共{len(all_pts)}只，候选{all_pts}）')
-                custom_click(f, name, body, w=36, h=42, roi=tag_roi,
-                             gone=(name, pick, 36, 38))
+                if custom_click(f, name, body, w=36, h=42, roi=tag_roi,
+                                gone=(name, pick, 36, 38)):
+                    f.pending_mark = '鏖战小怪'
                 return True
 
             if name == 'ld_jingying':
+                # 挑战详情页名牌偏左（x≈390）：若命中偏左（<480）先复查是否正在淡入挑战/离开按钮
+                if pts[0] < 480:
+                    if f.worker.sleep_fast(0.28):
+                        f.stop()
+                    screen2 = action.screenshot(f.worker.thread_id)
+                    if isinstance(screen2, np.ndarray):
+                        f._screen = screen2
+                        ms2 = f._use_multiscale(screen2)
+                        for hi_name in ('ld_tiaozhan', 'ld_likai'):
+                            hi_tpl = f.worker.imgs.get(hi_name)
+                            if hi_tpl is not None and action.locate(screen2, hi_tpl, 0, multiscale=ms2):
+                                return True
+                        jy2 = action.locate(screen2, f.worker.imgs['ld_jingying'], 0, multiscale=ms2)
+                        if not jy2:
+                            return True
+                        pts = jy2[0]
                 body, tag_roi = _monster_click_and_roi(pts)
                 f.worker.message_output(f'点击精英怪：标签{pts} → 本体{body}')
                 if custom_click(f, name, body, w=36, h=42, roi=tag_roi,
                                 gone=(name, pts, 36, 38)):
-                    f.pending_elite = True
+                    f.pending_mark = '混沌精英战'
                 return True
 
-            # 6.5 混沌精英进入战斗（挑战 / 失败重新挑战）：缩短进战等待并开启开局标中间小怪
-            if name == 'ld_tiaozhan' and f.pending_elite:
-                f.worker.message_output('混沌精英战：点击挑战并准备标记最中间小怪')
-                btn_roi = (max(0, pts[0] - w // 2 - 20), max(0, pts[1] - h // 2 - 20), w + 40, h + 40)
-                if custom_click(f, 'ld_tiaozhan_elite', pts, w=w, h=max(10, h - 10), roi=btn_roi,
-                                gone=('ld_tiaozhan', pts, w, h)):
-                    f.pending_elite = False
-                    f.in_elite_battle = True
-                    f.need_mark_mid = True
-                return True
+            # 6.5 混沌精英 / 鏖战小怪进入战斗（挑战 / 失败重新挑战）：缩短进战等待并开启开局标中间小怪（关底Boss不触发）
+            if name == 'ld_tiaozhan':
+                mark_tag = f.pending_mark
+                if not mark_tag:
+                    # 兜底识别：若从挑战页直接启动或因过渡帧跳过了选怪点击，按挑战页名牌区分小怪/精英与关底Boss
+                    jy_tpl = f.worker.imgs.get('ld_jingying')
+                    pt_tpl = f.worker.imgs.get('ld_putong')
+                    if jy_tpl is not None and action.locate(f._screen, jy_tpl, 0, multiscale=ms):
+                        mark_tag = '混沌精英战'
+                    elif pt_tpl is not None and action.locate(f._screen, pt_tpl, 0, multiscale=ms):
+                        mark_tag = '鏖战小怪'
+                if mark_tag:
+                    f.worker.message_output(f'{mark_tag}：点击挑战并准备标记最中间小怪')
+                    btn_roi = (max(0, pts[0] - w // 2 - 20), max(0, pts[1] - h // 2 - 20), w + 40, h + 40)
+                    if custom_click(f, 'ld_tiaozhan_mark', pts, w=w, h=max(10, h - 10), roi=btn_roi,
+                                    gone=('ld_tiaozhan', pts, w, h)):
+                        f.pending_mark = ''
+                        f.in_mark_battle = mark_tag
+                        f.need_mark_mid = True
+                    return True
 
-            if name == 'ld_chongxin_tz' and f.in_elite_battle:
-                f.worker.message_output('混沌精英战失败：点击重新挑战并准备重新标记最中间小怪')
+            if name == 'ld_chongxin_tz' and f.in_mark_battle:
+                f.worker.message_output(f'{f.in_mark_battle}失败：点击重新挑战并准备重新标记最中间小怪')
                 btn_roi = (max(0, pts[0] - w // 2 - 20), max(0, pts[1] - h // 2 - 20), w + 40, h + 40)
-                if custom_click(f, 'ld_tiaozhan_elite', pts, w=w, h=max(10, h - 10), roi=btn_roi,
+                if custom_click(f, 'ld_tiaozhan_mark', pts, w=w, h=max(10, h - 10), roi=btn_roi,
                                 gone=('ld_chongxin_tz', pts, w, h)):
                     f.need_mark_mid = True
                 return True
@@ -922,10 +1059,18 @@ class Worker(QObject):
         # verify_retries=0：禁止不重新识图就盲目重戳原坐标，防止“离开”切回大地图时误触同位置的“唤息”
         fsm.add_state('main', targets=self.LIUDAO_TARGETS, on_match=on_match,
                       on_frame=on_frame, match_mode='order',
-                      delay=(0.25, 0.45), no_match_sleep=(0.06, 0.12),
-                      timeout=15.0, on_timeout=on_timeout, slow_poll_sleep=0.35,
-                      verify_poll=0.10, verify_timeout=2.0, verify_retries=0,
+                      delay=(0.15, 0.25), no_match_sleep=(0.06, 0.12),
+                      timeout=15.0, on_timeout=on_timeout, slow_poll_sleep=0.30,
+                      verify_poll=0.10, verify_first_poll=0.02,
+                      verify_timeout=1.5, verify_retries=0, verify_threshold=0.03,
                       stuck_limit=5, on_stuck=on_stuck, diag_timeout=120)
+        # 战斗快路径状态：仅扫描战斗中可能出现的少量模板（~4ms），保持轻快轮询以秒级感知战斗结束
+        fsm.add_state('battle', targets=['jujue', 'zhunbei', 'ld_popup_queren'],
+                      on_match=on_match, on_frame=on_frame, match_mode='order',
+                      delay=(0.12, 0.22), no_match_sleep=(0.16, 0.24),
+                      verify_poll=0.10, verify_first_poll=0.02,
+                      verify_timeout=1.5, verify_retries=0, verify_threshold=0.03,
+                      stuck_limit=5, on_stuck=on_stuck, diag_timeout=180)
         fsm.run('main', self.cishu_max)
 
     # ============================================================

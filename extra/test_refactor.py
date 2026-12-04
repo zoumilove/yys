@@ -130,6 +130,7 @@ def main():
     mimgs = {'a': [tplA, 0.95, 'a', None], 'b': [tplB, 0.95, 'b', None],
              'guding': [tplG, 0.95, 'guding', None]}
 
+    orig_screenshot, orig_touch = action.screenshot, action.touch
     state = {'frame': frameA, 'flip': True, 'fail_once': False}
     action.screenshot = lambda tid: state['frame'].copy()
 
@@ -590,6 +591,64 @@ def main():
             assert 525 <= mx <= 570 and 215 <= my <= 255, f'中间小怪标记坐标异常: {(mx, my)}'
             ok('混沌精英战开局自动标记最中间小怪校验（仅标 1 次）')
 
+            # 测试Q2：鏖战小怪开局自动标记最中间小怪（含直接从挑战页进入兜底，且关底Boss 17_点击挑战 不误标）
+            def _run_mark_seq(seq_list):
+                w_m = Worker(0)
+                w_m.cishu_max = 1
+                w_m.isRunning = True
+                w_m.imgs = ld_imgs
+                w_m.message_output = lambda m: None
+                w_m.sleep_fast = lambda t=0: not w_m.isRunning
+                st_m = {'idx': 0, 'marks': []}
+
+                def m_shot(tid):
+                    cur = seq_list[min(st_m['idx'], len(seq_list) - 1)]
+                    if 'battle' in cur:
+                        st_m['idx'] += 1
+                    return q_frames[cur].copy()
+
+                def m_cav(pos, tid, ref, **k):
+                    cur = seq_list[min(st_m['idx'], len(seq_list) - 1)]
+                    if cur == '12_点击最后一个选择.png':
+                        w_m.isRunning = False
+                    else:
+                        st_m['idx'] += 1
+                    return True
+
+                sv = (action.screenshot, action.click_and_verify, action.touch)
+                action.screenshot = m_shot
+                action.click_and_verify = m_cav
+                action.touch = lambda pos, tid: st_m['marks'].append(list(pos))
+                try:
+                    w_m.liudaofunc()
+                finally:
+                    action.screenshot, action.click_and_verify, action.touch = sv
+                return st_m['marks']
+
+            # 正常鏖战流程：10_鏖战之屿 → 11_挑战 → 战斗(2帧) → 战后技能选择
+            az_marks = _run_mark_seq(['10_鏖战之屿.png', '11_挑战.png', '22_battle', '22_battle', '12_点击最后一个选择.png'])
+            assert len(az_marks) == 1 and 525 <= az_marks[0][0] <= 570 and 215 <= az_marks[0][1] <= 255, (
+                f'鏖战小怪应只标 1 次中间小怪，实际: {az_marks}')
+            # 跨战斗主题皮肤验证（孔雀主题自动按钮浅色白底红字，ld_battle_auto 不命中，依赖 ld_battle_ret 识别）
+            f24_path = os.path.join(ld_dir, '24_鏖战战斗_孔雀主题.png')
+            if os.path.isfile(f24_path):
+                f24 = cv2.cvtColor(cv2.imdecode(np.fromfile(f24_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+                assert action.locate(f24, ld_imgs['ld_battle_ret'], 0), '孔雀主题战斗界面未命中跨皮肤模板 ld_battle_ret'
+                assert not action.locate_ordered(f24, ld_wants), '孔雀主题战斗中不应误触发非战斗目标'
+                q_frames['24_battle_peacock'] = f24
+                peacock_marks = _run_mark_seq([
+                    '10_鏖战之屿.png', '11_挑战.png', '24_battle_peacock', '24_battle_peacock', '12_点击最后一个选择.png',
+                ])
+                assert len(peacock_marks) == 1 and 525 <= peacock_marks[0][0] <= 570, (
+                    f'孔雀主题鏖战未正确标中间小怪: {peacock_marks}')
+            # 直接从 11_挑战.png 切入（过渡帧跳过选怪点击时的兜底识别）
+            az_direct = _run_mark_seq(['11_挑战.png', '22_battle', '22_battle', '12_点击最后一个选择.png'])
+            assert len(az_direct) == 1, f'挑战页直接切入鏖战未兜底标中间小怪: {az_direct}'
+            # 关底Boss：16_离开 → 17_点击挑战 → 战斗(2帧) → 结算，不应标中间小怪
+            boss_marks = _run_mark_seq(['16_有幸运宝匣点击右下角离开.png', '17_点击挑战.png', '22_battle', '22_battle', '12_点击最后一个选择.png'])
+            assert len(boss_marks) == 0, f'关底Boss不应触发标中间小怪: {boss_marks}'
+            ok('鏖战小怪自动标中间小怪（含跨皮肤检测 / 挑战页兜底 / 关底Boss不误标）')
+
         # 测试R：ADB 原始帧截图头部解析（12 字节老安卓 / 16 字节 Android 9+ / 异常格式回退）
         def _fake_raw_run(buf):
             class _R:
@@ -705,6 +764,242 @@ def main():
         dt_sf = time.perf_counter() - t_s0
         assert 0.04 <= dt_sf < 0.20, f'sleep_fast(0.06) 时长异常: {dt_sf:.3f}s'
         ok('sleep_fast 精细定时与停止响应校验')
+
+        # 测试U：ADB Server 直连 Socket 原始帧(RGB) / shell 退出码 / 失败3次自动回退 subprocess
+        import socket as _sock
+        srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(8)
+        srv_port = srv.getsockname()[1]
+        raw_payload = np.array([8, 6, 1, 0], dtype=np.uint32).tobytes() + px.tobytes()
+
+        def _mock_adb_srv():
+            for _ in range(4):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                with conn:
+                    def _read_req():
+                        ln = int(conn.recv(4).decode('ascii'), 16)
+                        return conn.recv(ln).decode('utf-8')
+                    _tr = _read_req()
+                    conn.sendall(b'OKAY')
+                    svc = _read_req()
+                    conn.sendall(b'OKAY')
+                    if svc == 'exec:screencap':
+                        conn.sendall(raw_payload)
+                    elif 'fail_cmd' in svc:
+                        conn.sendall(b'__RC:1\r\n')
+                    else:
+                        conn.sendall(b'__RC:0\r\n')
+
+        srv_th = threading.Thread(target=_mock_adb_srv, daemon=True)
+        srv_th.start()
+        old_port = os.environ.get('ANDROID_ADB_SERVER_PORT')
+        os.environ['ANDROID_ADB_SERVER_PORT'] = str(srv_port)
+        try:
+            rgb_sock = action._adb_sock_screenshot('mock-ser')
+            assert rgb_sock is not None and rgb_sock.shape == (6, 8, 3), f'Socket截图异常: {rgb_sock}'
+            assert tuple(rgb_sock[0, 0]) == (10, 20, 30), f'Socket RGBA->RGB 通道错位: {rgb_sock[0, 0]}'
+            assert action._adb_sock_shell_rc('mock-ser', 'input swipe 1 2 1 2 50') is True
+            assert action._adb_sock_shell_rc('mock-ser', 'fail_cmd') is False
+        finally:
+            srv.close()
+            if old_port is None:
+                os.environ.pop('ANDROID_ADB_SERVER_PORT', None)
+            else:
+                os.environ['ANDROID_ADB_SERVER_PORT'] = old_port
+        # 端口关闭后 Socket 返回 None，连续失败 3 次后记满 _sock_fail 触发回退
+        os.environ['ANDROID_ADB_SERVER_PORT'] = str(srv_port)
+        action._sock_fail.pop('mock-dead', None)
+        saved_adb_en, saved_dev = list(action.adb_enable), list(action.devices_tab)
+        saved_adb_shot = action._adb_screenshot
+        fb_cnt = {'n': 0}
+        action.adb_enable = [True]
+        action.devices_tab = ['mock-dead']
+        action._adb_screenshot = lambda ser: (fb_cnt.__setitem__('n', fb_cnt['n'] + 1),
+                                              np.zeros((6, 8, 3), dtype=np.uint8))[1]
+        try:
+            for _ in range(4):
+                res_s = orig_screenshot(0)
+                assert res_s is not None and res_s.shape == (6, 8, 3)
+            assert action._sock_fail.get('mock-dead', 0) == 3 and fb_cnt['n'] == 4, (
+                f'Socket 失败回退异常: fail={action._sock_fail}, fb={fb_cnt}')
+        finally:
+            action.adb_enable, action.devices_tab = saved_adb_en, saved_dev
+            action._adb_screenshot = saved_adb_shot
+            action._sock_fail.pop('mock-dead', None)
+            if old_port is None:
+                os.environ.pop('ANDROID_ADB_SERVER_PORT', None)
+            else:
+                os.environ['ANDROID_ADB_SERVER_PORT'] = old_port
+        ok('ADB Server 直连 Socket 截图/点击与失败自动回退')
+
+        # 测试V：gone 帧白名单安全复用（ld_putong→ld_tiaozhan 省 1 次截屏；ld_likai 绝不复用旧帧）
+        v_shots = {'n': 0}
+        v_clicks = []
+        w_v1 = Worker(0)
+        w_v1.cishu_max = 1
+        w_v1.isRunning = True
+        w_v1.imgs = ld_imgs
+        w_v1.message_output = lambda m: None
+        w_v1.sleep_fast = lambda t=0: not w_v1.isRunning
+
+        def v1_shot(tid):
+            v_shots['n'] += 1
+            return ld_frames['10_鏖战之屿.png'].copy()
+
+        def v1_cav(pos, tid, ref, **k):
+            v_clicks.append(list(pos))
+            if len(v_clicks) == 1:
+                # 模拟点击普通怪后确认帧直接进入 11_挑战.png
+                action._last_verify_frame[tid] = ld_frames['11_挑战.png'].copy()
+            else:
+                w_v1.isRunning = False
+            return True
+
+        sv_v = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = v1_shot, v1_cav
+        try:
+            w_v1.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_v
+        assert len(v_clicks) == 2 and v_shots['n'] == 1, (
+            f'ld_putong→ld_tiaozhan 应复用 gone 帧仅截 1 次屏，实际 shots={v_shots["n"]}, clicks={len(v_clicks)}')
+
+        # V2：ld_likai 不在复用白名单内，即便确认帧已出现地图，下一轮也必须重新截屏
+        v2_shots = {'n': 0}
+        v2_clicks = []
+        w_v2 = Worker(0)
+        w_v2.cishu_max = 1
+        w_v2.isRunning = True
+        w_v2.imgs = ld_imgs
+        w_v2.message_output = lambda m: None
+        w_v2.sleep_fast = lambda t=0: not w_v2.isRunning
+
+        def v2_shot(tid):
+            v2_shots['n'] += 1
+            return (ld_frames['15_淬炼之屿点击右下角离开.png'].copy()
+                    if v2_shots['n'] == 1 else ld_frames['09_鏖战.png'].copy())
+
+        def v2_cav(pos, tid, ref, **k):
+            v2_clicks.append(list(pos))
+            if len(v2_clicks) == 1:
+                action._last_verify_frame[tid] = ld_frames['09_鏖战.png'].copy()
+            else:
+                w_v2.isRunning = False
+            return True
+
+        sv_v2 = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = v2_shot, v2_cav
+        try:
+            w_v2.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_v2
+        assert len(v2_clicks) == 2 and v2_shots['n'] == 2, (
+            f'ld_likai 不应复用旧帧，须重截第 2 帧，实际 shots={v2_shots["n"]}')
+        ok('gone 帧白名单安全复用与非白名单隔离校验')
+
+        # 测试W：main↔battle 战斗快路径 + 开局 jujue 悬赏封印防吞中间小怪标记
+        if '24_battle_peacock' in q_frames:
+            f_bat_jujue = q_frames['24_battle_peacock'].copy()
+            jj_img = ld_imgs['jujue'][0]
+            jh, jw = jj_img.shape[:2]
+            f_bat_jujue[340:340 + jh, 720:720 + jw] = jj_img
+            w_seq = ['10_鏖战之屿.png', '11_挑战.png', 'bat_jujue', '24_battle_peacock', '12_点击最后一个选择.png']
+            w_frames = dict(q_frames)
+            w_frames['bat_jujue'] = f_bat_jujue
+            w_b = Worker(0)
+            w_b.cishu_max = 1
+            w_b.isRunning = True
+            w_b.imgs = ld_imgs
+            w_b.message_output = lambda m: None
+            w_b.sleep_fast = lambda t=0: not w_b.isRunning
+            wb_st = {'idx': 0, 'marks': [], 'events': []}
+
+            def wb_shot(tid):
+                cur = w_seq[min(wb_st['idx'], len(w_seq) - 1)]
+                if cur == '24_battle_peacock':
+                    wb_st['idx'] += 1
+                return w_frames[cur].copy()
+
+            def wb_cav(pos, tid, ref, **k):
+                cur = w_seq[min(wb_st['idx'], len(w_seq) - 1)]
+                wb_st['events'].append((cur, list(pos)))
+                if cur == '12_点击最后一个选择.png':
+                    w_b.isRunning = False
+                else:
+                    wb_st['idx'] += 1
+                return True
+
+            def wb_touch(pos, tid):
+                cur = w_seq[min(wb_st['idx'], len(w_seq) - 1)]
+                wb_st['marks'].append((cur, list(pos)))
+
+            sv_w = (action.screenshot, action.click_and_verify, action.touch)
+            action.screenshot, action.click_and_verify, action.touch = wb_shot, wb_cav, wb_touch
+            try:
+                w_b.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.touch = sv_w
+            # 1) bat_jujue 帧必须先点掉 jujue (x≈740, y≈360)，绝不在有 jujue 时标小怪
+            jj_ev = [e for e in wb_st['events'] if e[0] == 'bat_jujue']
+            assert len(jj_ev) == 1 and 700 <= jj_ev[0][1][0] <= 780, f'未在 battle 状态优先点掉 jujue: {wb_st}'
+            # 2) jujue 消失后的下一帧才标记中间小怪，且仅标 1 次
+            assert len(wb_st['marks']) == 1 and wb_st['marks'][0][0] != 'bat_jujue', (
+                f'开局标记被 jujue 吞点或重复标记: {wb_st["marks"]}')
+            # 3) 战斗结束当帧切回 main 并点掉技能选择
+            assert any(e[0] == '12_点击最后一个选择.png' for e in wb_st['events']), wb_st['events']
+            ok('main↔battle 战斗快路径与 jujue 防吞中间小怪标记校验')
+
+        # 测试X：ld_jingying 左侧过渡态防误戳 + _unconfirmed 跨按钮清理 + multiscale=False 行为校验
+        # X1: 构造左侧精英名牌（x≈390, <480）无挑战按钮的过渡帧，复查帧切换为 11_挑战.png → 应让渡给挑战按钮
+        f_jy_left = np.zeros((640, 1136, 3), dtype=np.uint8)
+        jy_tpl_img = ld_imgs['ld_jingying'][0]
+        f_jy_left[250:250 + jy_tpl_img.shape[0], 370:370 + jy_tpl_img.shape[1]] = jy_tpl_img
+        w_x = Worker(0)
+        w_x.cishu_max = 1
+        w_x.isRunning = True
+        w_x.imgs = ld_imgs
+        w_x.message_output = lambda m: None
+        w_x.sleep_fast = lambda t=0: not w_x.isRunning
+        x_st = {'shots': 0, 'clicked': None}
+
+        def x_shot(tid):
+            x_st['shots'] += 1
+            return f_jy_left.copy() if x_st['shots'] == 1 else ld_frames['11_挑战.png'].copy()
+
+        def x_cav(pos, tid, ref, **k):
+            x_st['clicked'] = list(pos)
+            w_x.isRunning = False
+            return True
+
+        sv_x = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = x_shot, x_cav
+        try:
+            w_x.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_x
+        assert x_st['clicked'] is not None and x_st['clicked'][0] > 960 and x_st['clicked'][1] > 480, (
+            f'ld_jingying 左侧过渡态未让渡给挑战按钮: {x_st}')
+
+        # X2: mark_clicked 清理其他按钮的过期 _unconfirmed 记录
+        fsm_x = TaskFSM(MockWorker(mimgs))
+        fsm_x._unconfirmed['ld_likai'] = time.time()
+        fsm_x._unconfirmed['ld_map_aozhan'] = time.time()
+        fsm_x.mark_clicked('ld_map_aozhan')
+        assert 'ld_likai' not in fsm_x._unconfirmed and 'ld_map_aozhan' in fsm_x._unconfirmed
+
+        # X3: multiscale=False 跳过 6x 缩放重试，multiscale=True 仍可命中 0.9x 缩放图
+        f11_small = cv2.resize(ld_frames['11_挑战.png'], (int(1136 * 0.9), int(640 * 0.9)))
+        tz_no_roi = [ld_imgs['ld_tiaozhan'][0], 0.84, 'ld_tiaozhan_ms_test', None]
+        action._scale_cache.pop(('ld_tiaozhan_ms_test', f11_small.shape[:2]), None)
+        action._scale_retry_cd.pop(('ld_tiaozhan_ms_test', f11_small.shape[:2]), None)
+        assert action.locate(f11_small, tz_no_roi, 0, multiscale=False) == []
+        assert action.locate(f11_small, tz_no_roi, 0, multiscale=True) != []
+        ok('ld_jingying 过渡态防护 / _unconfirmed 跨按钮清理 / multiscale 开关校验')
 
     print(f'\n全部 {len(PASS)} 项测试通过')
 
