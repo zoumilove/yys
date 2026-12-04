@@ -366,6 +366,7 @@ def main():
             '19_混沌精英.png': 'ld_jingying',
             '20_宁息.png': 'ld_map_ningxi',
             '21_重新挑战.png': 'ld_chongxin_tz',
+            '23_唤息弹窗.png': 'ld_huanxi_popup',
         }
         # 校验选岛优先级：淬炼 > 神秘 > 宁息 > 鏖战 > 混沌
         t_idx = {n: i for i, n in enumerate(Worker.LIUDAO_TARGETS)}
@@ -398,7 +399,7 @@ def main():
         ld_frames['18_底页.png'] = f18_base
         seq = [
             '01_开启.png', '02_确定.png', '03_开启.png', '04_选择.png', '05_选择.png',
-            '14_点击淬炼之屿.png', '15_淬炼之屿点击右下角离开.png',
+            '14_点击淬炼之屿.png', '15_淬炼之屿点击右下角离开.png', '23_唤息弹窗.png',
             '06_神秘.png', '07_神秘之屿.png',
             '09_鏖战.png', '10_鏖战之屿.png', '11_挑战.png', '21_重新挑战.png',
             '12_点击最后一个选择.png', '13_点击获得奖励.png',
@@ -420,7 +421,7 @@ def main():
         def ld_cav(pos, tid, ref, **k):
             cur = seq[min(replay['idx'], len(seq) - 1)]
             replay['clicks'].append((cur, list(pos)))
-            replay['rois'].append((cur, k.get('roi')))
+            replay['rois'].append((cur, k.get('roi'), k.get('retries')))
             replay['idx'] += 1
             return True
 
@@ -435,8 +436,9 @@ def main():
         assert not any('错误' in m for m in ld_msgs), [m for m in ld_msgs if '错误' in m]
         assert any('六道之门次数：1/1' in m for m in ld_msgs), ld_msgs
         assert any('次数已达上限' in m for m in ld_msgs), ld_msgs
-        # 所有点击必须携带局部 ROI（严禁 roi=None 全屏比对）
-        assert all(r is not None for _, r in replay['rois']), [x for x in replay['rois'] if x[1] is None]
+        # 所有点击必须携带局部 ROI 且 retries=0（严禁盲目重戳误触重叠按钮如离开→唤息）
+        assert all(r is not None for _, r, _ in replay['rois']), [x for x in replay['rois'] if x[1] is None]
+        assert all(rt == 0 for _, _, rt in replay['rois']), [x for x in replay['rois'] if x[2] != 0]
         clicks_by_step = {}
         for s, p in replay['clicks']:
             clicks_by_step.setdefault(s, []).append(p)
@@ -456,6 +458,9 @@ def main():
         # 19_混沌精英：点击精英怪本体 (x ≈ 638, y ≈ 273)
         p19 = clicks_by_step['19_混沌精英.png'][0]
         assert p19[0] > 600 and p19[1] > 235, f'混沌精英未点精英怪本体: {p19}'
+        # 23_唤息弹窗：必须点左侧红色“取消”按钮 (467, 389)，绝不能点右侧“确认” (669, 389)
+        p23 = clicks_by_step['23_唤息弹窗.png'][0]
+        assert 390 < p23[0] < 544 and 364 < p23[1] < 414, f'唤息弹窗未点取消: {p23}'
         # 21_重新挑战：点击左侧红色“重新挑战”按钮 (467, 389) 附近
         p21 = clicks_by_step['21_重新挑战.png'][0]
         assert 390 < p21[0] < 544 and 364 < p21[1] < 414, f'重新挑战落点偏移: {p21}'
@@ -535,6 +540,54 @@ def main():
             f'切入挑战页复查未让渡给挑战按钮，反而误点了: {race_state["clicked"]}'
         )
         ok('切入挑战页过渡态防误戳怪竞态校验')
+
+        # 测试Q：混沌精英战自动标记最中间小怪（19_混沌精英 → 11_挑战 → 22_混沌精英战斗，只标 1 次不取消红标）
+        f22_path = os.path.join(ld_dir, '22_混沌精英战斗.png')
+        if os.path.isfile(f22_path):
+            f22 = cv2.cvtColor(cv2.imdecode(np.fromfile(f22_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            assert action.locate(f22, ld_imgs['ld_battle_auto'], 0), '未识别混沌精英战斗左下角自动按钮'
+            assert not action.locate_ordered(f22, ld_wants), '战斗中不应误触发任何非战斗目标'
+            q_seq = ['19_混沌精英.png', '11_挑战.png', '22_battle', '22_battle', '12_点击最后一个选择.png']
+            q_frames = dict(ld_frames)
+            q_frames['22_battle'] = f22
+            wld4 = Worker(0)
+            wld4.cishu_max = 1
+            wld4.isRunning = True
+            wld4.imgs = ld_imgs
+            wld4.message_output = lambda m: None
+            wld4.sleep_fast = lambda t=0: not wld4.isRunning
+            q_state = {'idx': 0, 'marks': [], 'cavs': []}
+
+            def q_shot(tid):
+                cur = q_seq[min(q_state['idx'], len(q_seq) - 1)]
+                if cur == '22_battle':
+                    q_state['idx'] += 1
+                return q_frames[cur].copy()
+
+            def q_cav(pos, tid, ref, **k):
+                cur = q_seq[min(q_state['idx'], len(q_seq) - 1)]
+                q_state['cavs'].append((cur, list(pos)))
+                if cur == '12_点击最后一个选择.png':
+                    wld4.isRunning = False
+                else:
+                    q_state['idx'] += 1
+                return True
+
+            def q_touch(pos, tid):
+                q_state['marks'].append(list(pos))
+
+            saved_shot, saved_cav2, saved_touch = action.screenshot, action.click_and_verify, action.touch
+            action.screenshot = q_shot
+            action.click_and_verify = q_cav
+            action.touch = q_touch
+            try:
+                wld4.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.touch = saved_shot, saved_cav2, saved_touch
+            assert len(q_state['marks']) == 1, f'应只标记 1 次中间小怪，实际: {q_state["marks"]}'
+            mx, my = q_state['marks'][0]
+            assert 525 <= mx <= 570 and 215 <= my <= 255, f'中间小怪标记坐标异常: {(mx, my)}'
+            ok('混沌精英战开局自动标记最中间小怪校验（仅标 1 次）')
 
     print(f'\n全部 {len(PASS)} 项测试通过')
 

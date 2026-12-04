@@ -57,7 +57,9 @@ class TaskFSM:
                   verify=True, match_mode='best', timeout=None, on_timeout=None,
                   no_match_sleep=(0.15, 0.5), pause_every=None, pause_sleep=(1.0, 2.5),
                   stuck_limit=None, on_stuck=None, diag_timeout=None,
-                  on_no_match=None, on_frame=None):
+                  on_no_match=None, on_frame=None,
+                  verify_poll=0.25, verify_timeout=3.0, verify_retries=2,
+                  slow_poll_sleep=2.5):
         self.states[name] = {
             'targets': targets, 'on_match': on_match, 'delay': delay,
             'verify': verify, 'match_mode': match_mode, 'timeout': timeout,
@@ -66,6 +68,9 @@ class TaskFSM:
             'stuck_limit': stuck_limit, 'on_stuck': on_stuck,
             'diag_timeout': diag_timeout, 'on_no_match': on_no_match,
             'on_frame': on_frame,
+            'verify_poll': verify_poll, 'verify_timeout': verify_timeout,
+            'verify_retries': verify_retries,
+            'slow_poll_sleep': slow_poll_sleep,
         }
 
     def goto(self, name):
@@ -162,6 +167,8 @@ class TaskFSM:
                     roi = (rx, ry, w + 40, h + 40)
                     ok = action.click_and_verify(
                         xy, self.worker.thread_id, screen, roi=roi,
+                        timeout=st['verify_timeout'], retries=st['verify_retries'],
+                        poll=st['verify_poll'],
                         interrupt=lambda: not self.worker.isRunning)
                     if not self.worker.isRunning:
                         return
@@ -210,7 +217,7 @@ class TaskFSM:
                     self.worker.message_output(f'诊断：各模板最高得分 {scores}')
                 # 轮询间隔：长时间无匹配时降频
                 if self.slow_poll:
-                    if self.worker.sleep_fast(2.5):
+                    if self.worker.sleep_fast(st['slow_poll_sleep']):
                         return
                 elif st['pause_every'] and (self._next_pause is None
                                             or no_match_n >= self._next_pause):
@@ -238,15 +245,18 @@ class Worker(QObject):
         'ld_map_aozhan': '鏖战之屿', 'ld_map_hundun': '混沌之屿',
         'ld_title_shenmi': '神秘之屿返回',
         'ld_putong': '普通怪', 'ld_jingying': '精英怪',
-        'ld_tiaozhan': '挑战', 'ld_chongxin_tz': '重新挑战', 'ld_likai': '离开',
+        'ld_tiaozhan': '挑战', 'ld_chongxin_tz': '重新挑战',
+        'ld_huanxi_popup': '唤息弹窗取消', 'ld_popup_queren': '弹窗确认',
+        'ld_likai': '离开',
         'ld_jiangli': '获得奖励关闭', 'ld_end_jiangli': '结算奖励',
         'ld_end_ji': '结算退出',
     }
 
     # ============ 六道之门（净佛刹）配置 ============
-    # 优先级：系统/二次确认 > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>宁息>鏖战>混沌) > 开局三步
+    # 优先级：系统/弹窗(唤息取消优先于通用确认) > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>宁息>鏖战>混沌) > 开局三步
     LIUDAO_TARGETS = [
-        'notili', 'jujue', 'queding', 'queren', 'zhunbei', 'ld_chongxin_tz',
+        'notili', 'jujue', 'ld_huanxi_popup', 'ld_chongxin_tz',
+        'ld_popup_queren', 'queding', 'queren', 'zhunbei',
         'ld_end_jiangli', 'ld_end_ji',
         'ld_jiangli',
         'ld_xuanze_faqi', 'ld_xuanze_skill',
@@ -474,30 +484,40 @@ class Worker(QObject):
     # 六道之门（净佛刹）自动刷本
     def liudaofunc(self):
         fsm = self._new_fsm()
+        # 稳健节拍：右下角重叠按钮（离开/唤息、开启/确定）与切场景动画留足缓冲，防止淡出残影连点误触
         fsm.click_delay = {
-            'ld_kaiqi_entry': (0.8, 1.4),
-            'ld_queding': (0.8, 1.4),
-            'ld_kaiqi_start': (1.5, 2.5),
-            'ld_xuanze_faqi': (0.8, 1.4),
-            'ld_xuanze_skill': (0.8, 1.4),
-            'ld_map_cuilian': (1.0, 1.6),
-            'ld_map_shenmi': (1.0, 1.6),
-            'ld_map_ningxi': (1.0, 1.6),
-            'ld_map_aozhan': (1.0, 1.6),
-            'ld_map_hundun': (1.0, 1.6),
-            'ld_title_shenmi': (0.8, 1.4),
-            'ld_putong': (0.8, 1.4),
-            'ld_jingying': (0.8, 1.4),
-            'ld_tiaozhan': (4.0, 7.0),
-            'ld_chongxin_tz': (2.5, 4.5),
-            'ld_likai': (0.8, 1.4),
-            'ld_jiangli': (0.6, 1.0),
-            'ld_end_jiangli': (1.2, 2.0),
-            'ld_end_ji': (1.0, 1.6),
-            'queding': (0.8, 1.2),
-            'queren': (0.8, 1.2),
+            'ld_kaiqi_entry': (0.55, 0.85),
+            'ld_queding': (0.55, 0.85),
+            'ld_kaiqi_start': (1.1, 1.6),
+            'ld_xuanze_faqi': (0.55, 0.85),
+            'ld_xuanze_skill': (0.55, 0.85),
+            'ld_map_cuilian': (0.8, 1.2),
+            'ld_map_shenmi': (0.8, 1.2),
+            'ld_map_ningxi': (0.8, 1.2),
+            'ld_map_aozhan': (0.8, 1.2),
+            'ld_map_hundun': (0.8, 1.2),
+            'ld_title_shenmi': (0.7, 1.1),
+            'ld_putong': (0.65, 1.0),
+            'ld_jingying': (0.65, 1.0),
+            'ld_tiaozhan': (2.5, 4.0),
+            'ld_tiaozhan_elite': (0.8, 1.1),
+            'ld_chongxin_tz': (2.0, 3.0),
+            'ld_likai': (1.0, 1.4),
+            'ld_huanxi_popup': (0.55, 0.85),
+            'ld_popup_queren': (0.55, 0.85),
+            'ld_jiangli': (0.45, 0.75),
+            'ld_end_jiangli': (0.75, 1.15),
+            'ld_end_ji': (0.75, 1.15),
+            'queding': (0.55, 0.85),
+            'queren': (0.55, 0.85),
+            'zhunbei': (0.55, 0.85),
         }
         fsm._screen = None
+        # 混沌精英战标记状态：命中精英怪 → 点挑战进战 → 检测到左下角“自动”后点击最中间小怪标红标
+        fsm.pending_elite = False
+        fsm.in_elite_battle = False
+        fsm.need_mark_mid = False
+        ELITE_MID_POS = (548, 235)  # 混沌精英战前排最中间小怪胸口（避开后排主怪与我方中位）
 
         def _pick_first_or_third(all_pts, fallback):
             """三选一仅在 1 号（左）与 3 号（右）之间随机选，排除 2 号（居中 x≈569）"""
@@ -530,6 +550,7 @@ class Worker(QObject):
                     roi = (rx, ry, w + 40, h + 40)
                 ok = action.click_and_verify(
                     xy, f.worker.thread_id, f._screen, roi=roi,
+                    timeout=2.0, retries=0, poll=0.15,
                     interrupt=lambda: not f.worker.isRunning)
                 if not f.worker.isRunning:
                     f.stop()
@@ -551,17 +572,33 @@ class Worker(QObject):
             f.stuck_fails = 0
             f.last_fail = None
             f.last_click = name
-            dlo, dhi = f.click_delay.get(name, (0.6, 1.0))
+            dlo, dhi = f.click_delay.get(name, (0.5, 0.8))
             if f.worker.sleep_fast(action.human_delay(dlo, dhi)):
                 f.stop()
             return True
 
         def on_frame(f, screen):
             f._screen = screen
+            # 混沌精英战开局标记：检测到左下角“自动”按钮即说明战斗画面已加载，立即点击最中间小怪 1 次标红标
+            if f.need_mark_mid:
+                auto_tpl = f.worker.imgs.get('ld_battle_auto')
+                if auto_tpl is not None and action.locate(screen, auto_tpl, 0):
+                    if f.worker.sleep_fast(0.15):
+                        f.stop()
+                    xy = action.cheat(ELITE_MID_POS, 20, 14)
+                    action.touch(xy, f.worker.thread_id)
+                    f.need_mark_mid = False
+                    f.worker.message_output(f'混沌精英战：标记最中间小怪 {xy}')
 
         def on_match(f, name, pts, h, w, score):
             if f.slow_poll:
                 f.worker.message_output('战斗结束，恢复检测')
+            # 非战斗/非精英过渡界面出现时，重置混沌精英战标记上下文
+            if name not in ('ld_jingying', 'ld_putong', 'ld_tiaozhan', 'ld_chongxin_tz',
+                            'zhunbei', 'jujue', 'queding', 'queren', 'ld_popup_queren'):
+                f.pending_elite = False
+                f.in_elite_battle = False
+                f.need_mark_mid = False
             # 1. 体力不足双帧复核
             if name == 'notili':
                 screen2 = action.screenshot(f.worker.thread_id)
@@ -571,6 +608,12 @@ class Worker(QObject):
                     f.worker.message_output('体力不足，六道之门脚本停止')
                     action.alarm(2)
                     f.stop()
+                return True
+
+            # 1.5 误触唤息弹窗（“召唤宁息之屿”）：点击左侧红色“取消”按钮关闭，避免误花万相铃
+            if name == 'ld_huanxi_popup':
+                f.worker.message_output('检测到唤息弹窗：点击取消关闭')
+                custom_click(f, name, (467, 389), w=90, h=28, roi=(540, 255, 220, 50))
                 return True
 
             # 2. 净佛刹入口：达到次数上限时直接停留在入口页，不再开新局
@@ -619,7 +662,8 @@ class Worker(QObject):
                         pick = jy_pts[0]
                         body, tag_roi = _monster_click_and_roi(pick)
                         f.worker.message_output(f'混沌之屿优先点击精英怪：标签{pick} → 本体{body}')
-                        custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi)
+                        if custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi):
+                            f.pending_elite = True
                         return True
                 all_pts = action.locate(f._screen, f.worker.imgs['ld_putong'], 0)
                 if not all_pts:
@@ -627,7 +671,7 @@ class Worker(QObject):
                 # 防进岛动画抢跑：若仅检出 1 只且坐标偏左（x < 520），短暂等待后再截一帧复查，
                 # 避免右侧普通怪标签尚未淡入、瞬时粒子遮挡、或切入挑战页过渡帧时误点左侧小怪
                 if len(all_pts) == 1 and all_pts[0][0] < 520:
-                    if f.worker.sleep_fast(0.5):
+                    if f.worker.sleep_fast(0.45):
                         f.stop()
                     screen2 = action.screenshot(f.worker.thread_id)
                     if isinstance(screen2, np.ndarray):
@@ -643,7 +687,8 @@ class Worker(QObject):
                                 pick = jy_pts[0]
                                 body, tag_roi = _monster_click_and_roi(pick)
                                 f.worker.message_output(f'混沌之屿复查命中精英怪：标签{pick} → 本体{body}')
-                                custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi)
+                                if custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi):
+                                    f.pending_elite = True
                                 return True
                         pts2 = action.locate(screen2, f.worker.imgs['ld_putong'], 0)
                         if not pts2:
@@ -651,6 +696,9 @@ class Worker(QObject):
                         all_pts = pts2
                 pick = max(all_pts, key=lambda p: p[0])
                 body, tag_roi = _monster_click_and_roi(pick)
+                f.pending_elite = False
+                f.in_elite_battle = False
+                f.need_mark_mid = False
                 f.worker.message_output(f'点击最右侧普通怪：标签{pick} → 本体{body}（共{len(all_pts)}只，候选{all_pts}）')
                 custom_click(f, name, body, w=36, h=42, roi=tag_roi)
                 return True
@@ -658,7 +706,25 @@ class Worker(QObject):
             if name == 'ld_jingying':
                 body, tag_roi = _monster_click_and_roi(pts)
                 f.worker.message_output(f'点击精英怪：标签{pts} → 本体{body}')
-                custom_click(f, name, body, w=36, h=42, roi=tag_roi)
+                if custom_click(f, name, body, w=36, h=42, roi=tag_roi):
+                    f.pending_elite = True
+                return True
+
+            # 6.5 混沌精英进入战斗（挑战 / 失败重新挑战）：缩短进战等待并开启开局标中间小怪
+            if name == 'ld_tiaozhan' and f.pending_elite:
+                f.worker.message_output('混沌精英战：点击挑战并准备标记最中间小怪')
+                btn_roi = (max(0, pts[0] - w // 2 - 20), max(0, pts[1] - h // 2 - 20), w + 40, h + 40)
+                if custom_click(f, 'ld_tiaozhan_elite', pts, w=w, h=max(10, h - 10), roi=btn_roi):
+                    f.pending_elite = False
+                    f.in_elite_battle = True
+                    f.need_mark_mid = True
+                return True
+
+            if name == 'ld_chongxin_tz' and f.in_elite_battle:
+                f.worker.message_output('混沌精英战失败：点击重新挑战并准备重新标记最中间小怪')
+                btn_roi = (max(0, pts[0] - w // 2 - 20), max(0, pts[1] - h // 2 - 20), w + 40, h + 40)
+                if custom_click(f, 'ld_tiaozhan_elite', pts, w=w, h=max(10, h - 10), roi=btn_roi):
+                    f.need_mark_mid = True
                 return True
 
             # 7. 神秘之屿（无右下角离开按钮，如背包仿造）：点左上角返回箭头，监控静态标题变化
@@ -701,10 +767,12 @@ class Worker(QObject):
             if f.worker.sleep_fast(1.2):
                 f.stop()
 
+        # verify_retries=0：禁止不重新识图就盲目重戳原坐标，防止“离开”切回大地图时误触同位置的“唤息”
         fsm.add_state('main', targets=self.LIUDAO_TARGETS, on_match=on_match,
                       on_frame=on_frame, match_mode='order',
-                      delay=(0.6, 1.0), no_match_sleep=(0.3, 0.6),
-                      timeout=10.0, on_timeout=on_timeout,
+                      delay=(0.5, 0.8), no_match_sleep=(0.22, 0.40),
+                      timeout=15.0, on_timeout=on_timeout, slow_poll_sleep=1.0,
+                      verify_poll=0.15, verify_timeout=2.0, verify_retries=0,
                       stuck_limit=5, on_stuck=on_stuck, diag_timeout=120)
         fsm.run('main', self.cishu_max)
 

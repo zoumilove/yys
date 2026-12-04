@@ -178,5 +178,32 @@
       300,
       140
     ]
+  },
+  "ld_battle_auto": {
+    "threshold": 0.82,
+    "roi": [
+      0,
+      520,
+      140,
+      120
+    ]
+  },
+  "ld_huanxi_popup": {
+    "threshold": 0.84,
+    "roi": [
+      350,
+      230,
+      440,
+      110
+    ]
+  },
+  "ld_popup_queren": {
+    "threshold": 0.86,
+    "roi": [
+      540,
+      320,
+      260,
+      140
+    ]
   }
 }
