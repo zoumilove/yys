@@ -441,6 +441,11 @@ def main():
             clicks_by_step.setdefault(s, []).append(p)
         # 回到 01_开启 时直接停止，不应触发第 2 次点击
         assert len(clicks_by_step['01_开启.png']) == 1, clicks_by_step['01_开启.png']
+        # 04_法器三选一 & 05_技能三选一：仅在 1 号与 3 号位随机选，不能点 2 号位 (x ≈ 569)
+        p04 = clicks_by_step['04_选择.png'][0]
+        assert not (450 < p04[0] < 700), f'法器三选一误点了中间第2项: {p04}'
+        p05 = clicks_by_step['05_选择.png'][0]
+        assert not (450 < p05[0] < 700), f'开局技能三选一误点了中间第2项: {p05}'
         # 07_神秘之屿：点击左上角返回箭头 (36, 40) 附近
         p07 = clicks_by_step['07_神秘之屿.png'][0]
         assert p07[0] < 70 and p07[1] < 70, f'神秘之屿未点左上角返回: {p07}'

@@ -498,6 +498,16 @@ class Worker(QObject):
         }
         fsm._screen = None
 
+        def _pick_first_or_third(all_pts, fallback):
+            """三选一仅在 1 号（左）与 3 号（右）之间随机选，排除 2 号（居中 x≈569）"""
+            pts_list = sorted(all_pts, key=lambda p: p[0]) if all_pts else [fallback]
+            if len(pts_list) >= 3:
+                pool = [pts_list[0], pts_list[-1]]
+            else:
+                edge = [p for p in pts_list if not (450 < p[0] < 700)]
+                pool = edge if edge else pts_list
+            return random.choice(pool)
+
         def _monster_click_and_roi(tag_pos):
             """由名牌顶端“普通/精英”坐标推算怪物本体点击位，并返回静态名牌文字局部 ROI。
             名牌始终挂在怪物模型左上方，往右下偏移 (+75, +85) 落在怪物胸腹热区，
@@ -573,16 +583,16 @@ class Worker(QObject):
                     f.worker.message_output(f'六道之门次数：{f.count}/{f.worker.cishu_max}')
                 return None
 
-            # 4. 法器三选一（04）：随机选 1 个
+            # 4. 法器三选一（04）：仅在 1 号与 3 号之间随机选
             if name == 'ld_xuanze_faqi':
                 all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_faqi'], 0)
-                pick = random.choice(all_pts) if all_pts else pts
+                pick = _pick_first_or_third(all_pts, pts)
                 btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)
-                f.worker.message_output(f'法器随机选择：{pick}（共{len(all_pts) or 1}项）')
+                f.worker.message_output(f'法器(1/3随机)选择：{pick}（共{len(all_pts) or 1}项）')
                 custom_click(f, name, pick, w=w, h=max(10, h - 8), roi=btn_roi)
                 return True
 
-            # 5. 技能选择：4项（或最右x>=880，战后万相之赐）点最右侧；3项（开局技能）随机选
+            # 5. 技能选择：4项（或最右x>=880，战后万相之赐）点最右侧；3项（开局技能）仅在 1/3 号随机选
             if name == 'ld_xuanze_skill':
                 all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_skill'], 0)
                 if not all_pts:
@@ -592,8 +602,8 @@ class Worker(QObject):
                     pick = rightmost
                     f.worker.message_output(f'技能四选一点最右侧：{pick}')
                 else:
-                    pick = random.choice(all_pts)
-                    f.worker.message_output(f'开局技能随机选择：{pick}（共{len(all_pts)}项）')
+                    pick = _pick_first_or_third(all_pts, pts)
+                    f.worker.message_output(f'开局技能(1/3随机)选择：{pick}（共{len(all_pts)}项）')
                 btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)
                 custom_click(f, name, pick, w=w, h=max(10, h - 8), roi=btn_roi)
                 return True
