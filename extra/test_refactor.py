@@ -435,6 +435,7 @@ def main():
 
         assert not any('错误' in m for m in ld_msgs), [m for m in ld_msgs if '错误' in m]
         assert any('六道之门次数：1/1' in m for m in ld_msgs), ld_msgs
+        assert any('本轮（第1轮）完成，耗时' in m for m in ld_msgs), ld_msgs
         assert any('次数已达上限' in m for m in ld_msgs), ld_msgs
         # 所有点击必须携带局部 ROI 且 retries=0（严禁盲目重戳误触重叠按钮如离开→唤息）
         assert all(r is not None for _, r, _ in replay['rois']), [x for x in replay['rois'] if x[1] is None]

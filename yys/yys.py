@@ -518,6 +518,31 @@ class Worker(QObject):
         fsm.in_elite_battle = False
         fsm.need_mark_mid = False
         ELITE_MID_POS = (548, 235)  # 混沌精英战前排最中间小怪胸口（避开后排主怪与我方中位）
+        # 单轮耗时统计
+        fsm.round_start_ts = None
+        fsm.round_done = 0
+        fsm.round_total_sec = 0.0
+
+        def _fmt_dur(sec):
+            sec = max(0.0, float(sec))
+            if sec >= 60:
+                m, s = divmod(int(round(sec)), 60)
+                return f'{m}分{s:02d}秒'
+            return f'{sec:.1f}秒'
+
+        def _finish_round(f):
+            if f.round_start_ts is None:
+                return
+            cost = time.time() - f.round_start_ts
+            f.round_start_ts = None
+            f.round_done += 1
+            f.round_total_sec += cost
+            if f.round_done >= 2:
+                avg = f.round_total_sec / f.round_done
+                f.worker.message_output(
+                    f'本轮（第{f.round_done}轮）完成，耗时 {_fmt_dur(cost)}（平均 {_fmt_dur(avg)}）')
+            else:
+                f.worker.message_output(f'本轮（第{f.round_done}轮）完成，耗时 {_fmt_dur(cost)}')
 
         def _pick_first_or_third(all_pts, fallback):
             """三选一仅在 1 号（左）与 3 号（右）之间随机选，排除 2 号（居中 x≈569）"""
@@ -616,15 +641,19 @@ class Worker(QObject):
                 custom_click(f, name, (467, 389), w=90, h=28, roi=(540, 255, 220, 50))
                 return True
 
-            # 2. 净佛刹入口：达到次数上限时直接停留在入口页，不再开新局
-            if name == 'ld_kaiqi_entry' and f.count >= f.worker.cishu_max:
-                f.stop('六道之门次数已达上限')
+            # 2. 净佛刹入口：先结清上一轮耗时；达到次数上限时直接停留在入口页，不再开新局
+            if name == 'ld_kaiqi_entry':
+                _finish_round(f)
+                if f.count >= f.worker.cishu_max:
+                    f.stop('六道之门次数已达上限')
 
-            # 3. 编队开启（扣60体力）：正式计次
+            # 3. 编队开启（扣60体力）：正式计次并开始本轮计时
             if name == 'ld_kaiqi_start':
                 if f.prev_match != 'ld_kaiqi_start' or f.match_gap > 10.0:
+                    _finish_round(f)
                     f.count += 1
-                    f.worker.message_output(f'六道之门次数：{f.count}/{f.worker.cishu_max}')
+                    f.round_start_ts = time.time()
+                    f.worker.message_output(f'六道之门次数：{f.count}/{f.worker.cishu_max}（开始计时）')
                 return None
 
             # 4. 法器三选一（04）：仅在 1 号与 3 号之间随机选
