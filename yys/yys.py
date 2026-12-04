@@ -1,416 +1,777 @@
-import sys,random,time
-from PyQt6.QtCore import QObject,pyqtSignal
-import action
-from enum import Enum
-import cv2,pyautogui
+# -*- coding: utf-8 -*-
+"""yys.py - 阴阳师游戏模块
+任务基于 TaskFSM 状态机：状态 = 关注的模板集合 + 匹配回调 + 超时/卡死恢复。
+框架内置：验证点击（帧差）、计次、无匹配诊断（截图+得分）、拟人化等待。
+"""
+import random
+import time
+
+import cv2
 import numpy as np
+from PyQt6.QtCore import QObject, pyqtSignal
+
+import action
+
+
+class TaskStopped(Exception):
+    """任务正常结束（次数达标/体力不足等）"""
+
+
+class TaskFSM:
+    """轻量任务状态机
+
+    add_state(name, targets, on_match=..., ...) 注册状态，状态参数：
+      targets       该状态关注的模板名列表
+      on_match      匹配命中回调 (fsm, name, pts, h, w, score)，可跳转/计次/停止
+      on_frame      每帧回调 (fsm, screen) → 返回状态名则强制切换（探索地图判定用）
+      on_no_match   本帧无匹配回调 (fsm)（探索地图随机移动用）
+      on_timeout    持续无匹配超时回调 (fsm)（新号剧情降频轮询用）
+      on_stuck      同一按钮连续验证点击失败过多回调 (fsm)（卡死恢复用）
+      match_mode    'best' 取最高分 / 'order' 按列表顺序取首个命中
+      delay         点击后等待 (lo, hi)，可被 fsm.click_delay 按模板名覆盖
+      verify        点击后是否验证画面变化（帧差）
+      timeout       持续无匹配多久触发 on_timeout（秒）
+      stuck_limit   同一按钮连续验证点击失败上限（触发 on_stuck，需verify=True）
+      no_match_sleep 无匹配轮询间隔 (lo, hi)
+      pause_every   每隔N次无匹配随机长停顿，N在(lo,hi)随机
+      pause_sleep   长停顿时长 (lo, hi)
+      diag_timeout  无匹配多久保存诊断截图+得分（秒，None=关闭）
+    """
+    def __init__(self, worker):
+        self.worker = worker
+        self.state = None
+        self.states = {}
+        self.count = 0            # 任务计次
+        self.prev_match = None    # 上一帧命中的模板名（计次沿判定用）
+        self.last_match = None    # 本帧命中的模板名
+        self.match_gap = 0.0      # 距上次任意命中的秒数（整轮无命中时辅助计次沿判定）
+        self.last_click = None    # 上一次验证成功的点击模板名
+        self.stuck_fails = 0      # 同一按钮连续验证点击失败次数（卡死检测）
+        self.last_fail = None     # 上次验证点击失败的模板名
+        self.slow_poll = False    # 长无匹配后的降频轮询（新号战斗等待）
+        self.click_delay = {}     # 模板名 → (lo, hi) 点击后等待覆盖
+        self._next_pause = None
+        self._last_match_ts = None
+
+    def add_state(self, name, targets, on_match=None, delay=(0.3, 0.7),
+                  verify=True, match_mode='best', timeout=None, on_timeout=None,
+                  no_match_sleep=(0.15, 0.5), pause_every=None, pause_sleep=(1.0, 2.5),
+                  stuck_limit=None, on_stuck=None, diag_timeout=None,
+                  on_no_match=None, on_frame=None):
+        self.states[name] = {
+            'targets': targets, 'on_match': on_match, 'delay': delay,
+            'verify': verify, 'match_mode': match_mode, 'timeout': timeout,
+            'on_timeout': on_timeout, 'no_match_sleep': no_match_sleep,
+            'pause_every': pause_every, 'pause_sleep': pause_sleep,
+            'stuck_limit': stuck_limit, 'on_stuck': on_stuck,
+            'diag_timeout': diag_timeout, 'on_no_match': on_no_match,
+            'on_frame': on_frame,
+        }
+
+    def goto(self, name):
+        """切换状态（跳转到未注册状态时给出明确错误提示）"""
+        if name not in self.states:
+            raise ValueError(f'状态机不存在状态: {name}')
+        self.state = name
+
+    def stop(self, msg=None):
+        """终止任务（正常结束路径）"""
+        if msg:
+            self.worker.message_output(msg)
+        raise TaskStopped()
+
+    # ------------------------------------------------------------
+    def run(self, initial, cishu_max):
+        """运行状态机；cishu_max 为次数上限（inf=不限）"""
+        try:
+            self._loop(initial, cishu_max)
+        except TaskStopped:
+            pass
+        except Exception as e:
+            import traceback
+            self.worker.message_output(f'错误：{type(e).__name__}: {e}')
+            self.worker.message_output(traceback.format_exc())
+
+    def _warn_missing(self):
+        all_names = set()
+        for st in self.states.values():
+            all_names.update(st['targets'])
+        missing = sorted(n for n in all_names if n not in self.worker.imgs)
+        if missing:
+            self.worker.message_output(f'警告：以下模板不存在，已跳过：{missing}')
+
+    def _match(self, screen, names, mode):
+        """按模式匹配：'order' 按顺序取首个命中，'best' 取最高分"""
+        wants = [(n, self.worker.imgs[n]) for n in names if n in self.worker.imgs]
+        if mode == 'order':
+            # 共享一次灰度转换，按列表优先级取首个命中
+            hit = action.locate_ordered(screen, wants)
+            return (hit[0], hit[1], hit[2], hit[3], None) if hit else None
+        return action.locate_best(screen, wants)
+
+    def _loop(self, initial, cishu_max):
+        self.goto(initial)
+        self._warn_missing()
+        no_match_since = time.time()
+        no_match_n = 0
+        diag_done = False
+        while self.worker.isRunning:
+            st = self.states[self.state]
+            screen = action.screenshot(self.worker.thread_id)
+            if not isinstance(screen, np.ndarray):
+                self.worker.message_output('截图失败，等待重试')
+                if self.worker.sleep_fast(0.5):
+                    return
+                continue
+            # 帧钩子：按画面内容强制切换状态（如探索的地图/菜单判定）
+            if st['on_frame'] is not None:
+                new_state = st['on_frame'](self, screen)
+                if new_state and new_state in self.states:
+                    self.state = new_state
+                    st = self.states[new_state]
+            best = self._match(screen, st['targets'], st['match_mode'])
+            if best is not None:
+                name, pts, h, w, score = best
+                now = time.time()
+                # 距上次命中的间隔：整轮战斗无任何模板命中时 prev_match 不更新，
+                # 配合 match_gap>阈值 作为计次沿的补充判据（防止漏计次数）
+                self.match_gap = (now - self._last_match_ts
+                                  if self._last_match_ts else float('inf'))
+                self._last_match_ts = now
+                no_match_since = now
+                no_match_n = 0
+                diag_done = False
+                self.prev_match = self.last_match
+                self.last_match = name
+                # 状态回调：可能跳转/计次/停止；返回True表示否决本次点击
+                if st['on_match'] is not None:
+                    if st['on_match'](self, name, pts, h, w, score) is True:
+                        continue
+                self.slow_poll = False
+                st = self.states[self.state]  # 回调可能切换了状态
+                # 计次在回调中更新：超过上限时在点击前停止，
+                # 与旧版行为一致（最后一轮完整走完，第N+1轮不再点击）
+                if self.count > cishu_max:
+                    self.worker.message_output('次数已达上限')
+                    return
+                xy = action.cheat(pts, w, h - 10)
+                if st['verify']:
+                    # 以按钮区域为ROI验证画面变化：点击生效的客观判据
+                    rx = max(0, pts[0] - w // 2 - 20)
+                    ry = max(0, pts[1] - h // 2 - 20)
+                    roi = (rx, ry, w + 40, h + 40)
+                    ok = action.click_and_verify(
+                        xy, self.worker.thread_id, screen, roi=roi,
+                        interrupt=lambda: not self.worker.isRunning)
+                    if not self.worker.isRunning:
+                        return
+                    if not ok:
+                        # 卡死检测：同一按钮连续验证点击失败（画面始终无变化）
+                        # 与"连续命中同一模板"不同——后者在对话翻页等正常流程中经常出现
+                        self.stuck_fails = self.stuck_fails + 1 if name == self.last_fail else 1
+                        self.last_fail = name
+                        if st['stuck_limit'] and self.stuck_fails >= st['stuck_limit'] and st['on_stuck']:
+                            st['on_stuck'](self)
+                            self.stuck_fails = 0
+                            self.last_fail = None
+                            continue
+                        self.worker.message_output(f'点击 {name} 未生效（画面无变化），重试')
+                        continue
+                else:
+                    action.touch(xy, self.worker.thread_id)
+                self.stuck_fails = 0
+                self.last_fail = None
+                self.last_click = name
+                dlo, dhi = self.click_delay.get(name, st['delay'])
+                if self.worker.sleep_fast(action.human_delay(dlo, dhi)):
+                    return
+            else:
+                no_match_n += 1
+                elapsed = time.time() - no_match_since
+                # 持续无匹配超时 → 恢复动作
+                if st['timeout'] and elapsed > st['timeout'] and st['on_timeout']:
+                    no_match_since = time.time()
+                    st['on_timeout'](self)
+                    continue
+                # 本帧无匹配动作（如探索地图随机移动）
+                if st['on_no_match'] is not None:
+                    st['on_no_match'](self)
+                    no_match_since = time.time()
+                # 诊断：长时间无匹配 → 保存截图 + 各模板得分
+                if st['diag_timeout'] and elapsed > st['diag_timeout'] and not diag_done:
+                    diag_done = True
+                    wants = [(n, self.worker.imgs[n]) for n in st['targets']
+                             if n in self.worker.imgs]
+                    path = action.save_diag(screen, self.worker.game_name,
+                                            self.worker.thread_id, self.state)
+                    scores = action.locate_scores(screen, wants)
+                    self.worker.message_output(
+                        f'诊断：连续 {no_match_n} 次无匹配，画面已保存 {path}')
+                    self.worker.message_output(f'诊断：各模板最高得分 {scores}')
+                # 轮询间隔：长时间无匹配时降频
+                if self.slow_poll:
+                    if self.worker.sleep_fast(2.5):
+                        return
+                elif st['pause_every'] and (self._next_pause is None
+                                            or no_match_n >= self._next_pause):
+                    self._next_pause = no_match_n + random.randint(*st['pause_every'])
+                    if self.worker.sleep_fast(action.human_delay(*st['pause_sleep'])):
+                        return
+                else:
+                    if self.worker.sleep_fast(action.human_delay(*st['no_match_sleep'])):
+                        return
+
 
 class Worker(QObject):
     finished = pyqtSignal(int)
-    progress = pyqtSignal(str,int)
-    
-    def __init__(self,thread_id=None,index=None,cishu_max=None):
+    progress = pyqtSignal(str, int)
+
+    # 事件点击名（日志显示用）
+    CLICK_NAME = {
+        'qiling_tz': '挑战', 'qiling_jl': '奖励结算', 'qiling_sj': '点击空白区域',
+        'qiling_fq': '放弃结契', 'lt_xz': '选择', 'lt_ks': '开始',
+        'lt_jg': '进攻', 'lt_jl': '结算',
+        'ld_kaiqi_entry': '六道入口开启', 'ld_queding': '试炼式神确定',
+        'ld_kaiqi_start': '六道编队开启(x60)', 'ld_xuanze_faqi': '法器随机选择',
+        'ld_xuanze_skill': '技能选择', 'ld_map_cuilian': '淬炼之屿',
+        'ld_map_shenmi': '神秘之屿', 'ld_map_aozhan': '鏖战之屿',
+        'ld_map_hundun': '混沌之屿', 'ld_title_shenmi': '神秘之屿返回',
+        'ld_putong': '普通怪', 'ld_jingying': '精英怪',
+        'ld_tiaozhan': '挑战', 'ld_likai': '离开',
+        'ld_jiangli': '获得奖励关闭', 'ld_end_jiangli': '结算奖励',
+        'ld_end_ji': '结算退出',
+    }
+
+    # ============ 六道之门（净佛刹）配置 ============
+    # 优先级：系统/二次确认 > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>鏖战>混沌) > 开局三步
+    LIUDAO_TARGETS = [
+        'notili', 'jujue', 'queding', 'queren', 'zhunbei',
+        'ld_end_jiangli', 'ld_end_ji',
+        'ld_jiangli',
+        'ld_xuanze_faqi', 'ld_xuanze_skill',
+        'ld_likai', 'ld_tiaozhan', 'ld_putong', 'ld_jingying', 'ld_title_shenmi',
+        'ld_map_cuilian', 'ld_map_shenmi', 'ld_map_aozhan', 'ld_map_hundun',
+        'ld_kaiqi_start', 'ld_queding', 'ld_kaiqi_entry',
+    ]
+
+    # ============ 御魂/御灵/活动爬塔 配置 ============
+    YUHUN_COMMON_IMG = ['jujue', 'querenyuhun', 'zhidao', 'ying', 'jiangli', 'jiangli2',
+                        'jixu', 'zhunbei', 'guanbi', 'queding', 'shibai']
+    # 挑战按钮模板：匹配到代表进入新一轮挑战（用于计次和加载等待）
+    YUHUN_CHALLENGE_IMG = {'tiaozhan', 'tiaozhan2', 'tiaozhan3', 'tancha', 'yj_tz', 'hd_tz'}
+    # 体力不足：直接停止脚本并蜂鸣提醒
+    YUHUN_STOP_IMG = {'notili'}
+
+    # ============ 新号主线剧情 配置 ============
+    # 模板按游戏阶段分组，按出现频率排序——高频模板优先匹配
+    NEWBIE_DIALOG = ['t_jump', 't_kongbai', 't_dot', 't_dot2', 't_dot3', 't_dotcommon', 't_dotmini']
+    NEWBIE_BATTLE_START = ['t_zh', 't_preparation']
+    NEWBIE_SPECIAL = ['t_quick2', 't_quick', 't_continue', 't_fight', 't_eyes', 't_question']
+    NEWBIE_BATTLE_END = ['t_win', 't_reward1', 't_end', 't_end2', 't_end3']
+    # 按优先级合并：对话 > 战斗准备 > 特殊交互 > 战斗结算
+    NEWBIE_ALL = NEWBIE_DIALOG + NEWBIE_BATTLE_START + NEWBIE_SPECIAL + NEWBIE_BATTLE_END
+    # 不同阶段点击后的等待时间范围（秒）
+    NEWBIE_DELAY = {
+        'dialog': (0.3, 0.6),       # 对话翻页快
+        'battle_start': (1.5, 2.5),  # 进入战斗加载长
+        'special': (0.8, 1.2),       # 特殊交互中等
+        'battle_end': (1.0, 1.8),    # 结算动画
+    }
+
+    def __init__(self, thread_id=None, index=None, cishu_max=None):
         super().__init__()
-        self.game_name='yys'
-
-        #事件点击名
-        self.click_name = {
-            'qiling_tz': '挑战',
-            'qiling_jl': '奖励结算',
-            'qiling_sj': '点击空白区域',
-            'qiling_fq': '放弃结契',
-            'lt_xz': '选择',
-            'lt_ks': '开始',
-            'lt_jg': '进攻',
-            'lt_jl': '结算',
-        }
-
-        #随机范围
-        self.random_time = {
-            'qiling_tz': [50, 100],
-            'qiling_jl': [60, 100],
-            'qiling_sj': [50, 100],
-            'qiling_fq': [50, 100],
-            'lt_ks': [50, 100],
-            'lt_xz': [50, 100],
-            'lt_jg': [50, 100],
-            'lt_jl': [50, 100],
-        }
-
-        self.event_list = {
-            'qiling':['qiling_tz','qiling_sj','qiling_fq','qiling_jl'],
-            'liaotu':['lt_xz','lt_ks','lt_jg','qiling_jl'],
-        }
-
+        self.game_name = 'yys'
         self.thread_id = thread_id
-        #设置默认功能和次数
-        self.func=[{'description':'0 屏幕截图并保存','func_name':self.screenshotShowFunc,'count_default':'inf'},\
-        {'description':'1 寮突','func_name':self.liaotufunc,'count_default':3000},\
-        {'description':'2 御魂/御灵/活动爬塔','func_name':self.yuhunfunc,'count_default':3000},\
-        {'description':'3 探索(单刷)','func_name':self.tansuofunc,'count_default':3000},\
-        {'description':'4 契灵单刷','func_name':self.qilingfunc,'count_default':3000},\
-        {'description':'5 御魂司机','func_name':self.yuhunfunc1,'count_default':3000},\
-        {'description':'6 御魂打手','func_name':self.yuhunfunc2,'count_default':'inf'},\
-        {'description':'7 探索组队（司机）','func_name':self.tansuo_driver_func,'count_default':3000},\
-        {'description':'8 探索组队（打手）','func_name':self.tansuo_fighter_func,'count_default':'inf'},\
-        {'description':'9 当期爬塔（大富翁）','func_name':self.activity_func,'count_default':'inf'},\
-        {'description':'10 新号自动主线剧情','func_name':self.aotoNewbiePlot_func,'count_default':'inf'}]
-        #功能序号
-        self.index=index
-        self.cishu_max=cishu_max
-        self.isRunning=False
-        #读取文件
+        # 设置默认功能和次数
+        self.func = [
+            {'description': '0 屏幕截图并保存', 'func_name': self.screenshotShowFunc, 'count_default': 'inf'},
+            {'description': '1 寮突', 'func_name': self.liaotufunc, 'count_default': 240},
+            {'description': '2 御魂/御灵/活动爬塔', 'func_name': self.yuhunfunc, 'count_default': 240},
+            {'description': '3 探索单刷', 'func_name': self.tansuofunc, 'count_default': 240},
+            {'description': '4 契灵单刷', 'func_name': self.qilingfunc, 'count_default': 240},
+            {'description': '5 新号自动主线剧情', 'func_name': self.aotoNewbiePlot_func, 'count_default': 'inf'},
+            {'description': '6 六道之门(净佛刹)', 'func_name': self.liudaofunc, 'count_default': 10},
+        ]
+        # 功能序号
+        self.index = index
+        self.cishu_max = cishu_max
+        self.isRunning = False
+        # 读取文件
         self.imgs = action.load_imgs(self.game_name)
 
     def run(self):
-        #self.progress.emit('Thread is '+str(self.thread_id),self.thread_id)
-        #self.progress.emit('Call function index '+str(self.index)+' with max count of '+str(self.cishu_max),self.thread_id)
-        command=self.func[self.index]['func_name']
-        command()
-        self.finished.emit(self.thread_id)
-    
-    def message_output(self,msg):
-        self.progress.emit(msg,self.thread_id)
-    
-    #暂停并支持提前停止
-    def sleep_fast(self,t=0):
-        #return value indicates interrupt happens
-        for t_count in range(round(t/0.1)):
+        try:
+            if self.index is None or not (0 <= self.index < len(self.func)):
+                self.message_output(f'错误：无效的任务序号 {self.index}')
+                return
+            command = self.func[self.index]['func_name']
+            self.message_output(f'任务线程启动：{command.__name__}，次数上限 {self.cishu_max}')
+            command()
+        finally:
+            # 异常时也保证发出完成信号，避免界面按钮卡在"停止"
+            self.finished.emit(self.thread_id)
+
+    def message_output(self, msg):
+        self.progress.emit(msg, self.thread_id)
+
+    def sleep_fast(self, t=0):
+        """暂停并支持提前停止，返回True表示被中断"""
+        for t_count in range(round(t / 0.1)):
             if not self.isRunning:
                 return True
             time.sleep(0.1)
         return False
-    
-    # 截取模拟器屏幕 
+
+    def _new_fsm(self):
+        return TaskFSM(self)
+
+    # ------------------------------------------------------------
+    # 截取模拟器屏幕
     def screenshotShowFunc(self):
         # 截取模拟器屏幕 查看图片内容
-        screen=action.screenshot(self.thread_id)
+        screen = action.screenshot(self.thread_id)
+        if not isinstance(screen, np.ndarray):
+            self.message_output('截图失败，请检查设备连接')
+            return
         frame = np.array(screen)
         frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-        # # 显示图像
         cv2.imshow('Screenshot', frame)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
         return
-    
-    #   寮突
+
+    # ------------------------------------------------------------
+    # 寮突
     def liaotufunc(self):
-        cishu=0
-        # lt_xz/lt_ks 每轮只点一次，lt_jg/qiling_jl 可重复点击
-        started = False
+        fsm = self._new_fsm()
+        fsm.click_delay = {'lt_ks': (0.5, 1.0), 'lt_xz': (0.5, 1.0),
+                           'lt_jg': (0.5, 1.0), 'qiling_jl': (0.6, 1.0)}
 
-        while self.isRunning:
-            try:
-                screen=action.screenshot(self.thread_id)
-                # 已开始后从搜索列表中移除选择/开始，确保进攻/结算能被匹配到
-                if started:
-                    targets = ['lt_jg','qiling_jl']
-                else:
-                    targets = ['lt_xz','lt_ks','lt_jg','qiling_jl']
-                name, pts, h, w = self._match_first(screen, targets)
-                if name is None:
-                    continue
+        def on_match(f, name, pts, h, w, score):
+            f.worker.message_output(f'当前点击事件：{name}({self.CLICK_NAME.get(name, name)})')
+            f.worker.message_output(f'识别到的坐标点:{pts}')
+            # 开始/选择：计次并进入战斗（此后不再匹配开始/选择，避免误点）
+            if name in ('lt_ks', 'lt_xz'):
+                f.count += 1
+                f.worker.message_output('挑战次数：' + str(f.count))
+                f.goto('battle')
+            elif name == 'qiling_jl':
+                # 结算：回到菜单状态
+                f.goto('menu')
 
-                self.message_output(f"当前点击事件：{name}({self.click_name[name]})")
-                self.message_output(f"识别到的坐标点:{pts}")
+        fsm.add_state('menu', targets=['lt_ks', 'lt_xz', 'lt_jg', 'qiling_jl'],
+                      on_match=on_match, match_mode='order', diag_timeout=90)
+        fsm.add_state('battle', targets=['lt_jg', 'qiling_jl'],
+                      on_match=on_match, match_mode='order', diag_timeout=180)
+        fsm.run('menu', self.cishu_max)
 
-                if name=='lt_ks' or name=='lt_xz':
-                    started = True
-                    cishu+=1
-                    self.message_output('挑战次数：'+str(cishu))
-
-                if name == 'qiling_jl':
-                    started = False
-
-                t = random.randint(*self.random_time[name]) / 100
-                if cishu > self.cishu_max:
-                    self.message_output('进攻次数上限')
-                    return
-
-                xy = action.cheat(pts, w, h-10)
-                action.touch(xy, self.thread_id)
-                if self.sleep_fast(t): return
-            except Exception as e:
-                import traceback
-                self.message_output(f"错误：{type(e).__name__}: {e}")
-                self.message_output(traceback.format_exc())
-                return
-
-    ########################################################
-    #御魂/御灵单刷
+    # ------------------------------------------------------------
+    # 御魂/御灵/活动爬塔 单刷
     def yuhunfunc(self):
-        img_list = ['jujue','querenyuhun','zhidao','ying','jiangli','jiangli2','jixu','zhunbei','guanbi',
-                     'tiaozhan','tiaozhan2','tiaozhan3','queding','tancha','shibai','yj_tz','hd_tz']
-        self._yuhun_common(img_list)
+        fsm = self._new_fsm()
+        # 挑战按钮点击后加载战斗，等待时间显著更长
+        fsm.click_delay = {n: (5.0, 9.0) for n in self.YUHUN_CHALLENGE_IMG}
+        targets = self.YUHUN_COMMON_IMG + list(self.YUHUN_CHALLENGE_IMG) + ['notili']
+        self.message_output(f'御魂脚本启动：{len(targets)} 个模板，目标次数 {self.cishu_max}')
 
-    #============================================================
-    # 探索模块 - 配置定义
-    #============================================================
+        def on_match(f, name, pts, h, w, score):
+            # 体力不足：连续两次截图都匹配才确认（排除单帧误匹配），确认后停止并蜂鸣
+            if name in self.YUHUN_STOP_IMG:
+                screen2 = action.screenshot(f.worker.thread_id)
+                pts2 = (action.locate(screen2, f.worker.imgs['notili'], 0)
+                        if isinstance(screen2, np.ndarray) else [])
+                if pts2:
+                    f.worker.message_output('体力不足，脚本停止')
+                    action.alarm(2)
+                    f.stop()
+                return True  # 单帧误匹配：否决本次点击（状态机收到True跳过点击）
+            if name in self.YUHUN_CHALLENGE_IMG:
+                # 只在从非挑战界面切换到挑战界面时计次：
+                # 点击未生效（画面未变）或同屏多个挑战模板轮流匹配时，不会重复计数。
+                # match_gap>10s：整轮战斗无任何模板命中时 prev_match 沿失效，
+                # 用"距上次命中很久"补判为新一轮（战斗时长远超10秒）
+                if (f.prev_match not in self.YUHUN_CHALLENGE_IMG
+                        or f.match_gap > 10.0):
+                    f.count += 1
+                    f.worker.message_output(f'挑战次数：{f.count}/{f.worker.cishu_max}')
+                # 挑战是"决策"时刻，点前偶有犹豫（真人反应时间）
+                if random.random() < 0.3:
+                    if f.worker.sleep_fast(action.human_delay(0.3, 1.0)):
+                        return
+            else:
+                # 普通按钮：偶有反应时间
+                if random.random() < 0.15:
+                    if f.worker.sleep_fast(action.human_delay(0.15, 0.5)):
+                        return
+            f.worker.message_output(name)
+
+        fsm.add_state('loop', targets=targets, on_match=on_match,
+                      match_mode='best', pause_every=(8, 20), pause_sleep=(1.0, 2.5),
+                      diag_timeout=120)
+        fsm.run('loop', self.cishu_max)
+
+    # ------------------------------------------------------------
+    # 契灵单刷
+    # 操作逻辑：1.点击挑战 2.结契失败（放弃结契）3.结契成功（继续挑战）
+    def qilingfunc(self):
+        fsm = self._new_fsm()
+        fsm.click_delay = {'qiling_tz': (0.5, 1.0), 'qiling_sj': (0.5, 1.0),
+                           'qiling_fq': (0.5, 1.0), 'qiling_jl': (0.6, 1.0)}
+
+        def on_match(f, name, pts, h, w, score):
+            f.worker.message_output(f'当前点击事件：{name}({self.CLICK_NAME.get(name, name)})')
+            f.worker.message_output(f'识别到的坐标点:{pts}')
+            # 只在画面切换到挑战按钮时计次：点击未生效（画面未变）时不重复计数。
+            # match_gap>10s：整轮结契无任何模板命中时 prev_match 沿失效的补充判据
+            if name == 'qiling_tz' and (f.prev_match != 'qiling_tz'
+                                        or f.match_gap > 10.0):
+                f.count += 1
+                f.worker.message_output(f'挑战次数：{f.count}/{f.worker.cishu_max}')
+
+        fsm.add_state('main', targets=['qiling_tz', 'qiling_sj', 'qiling_fq', 'qiling_jl'],
+                      on_match=on_match, match_mode='order', diag_timeout=120)
+        fsm.run('main', self.cishu_max)
+
+    # ------------------------------------------------------------
+    # 新号自动主线剧情
+    def aotoNewbiePlot_func(self):
+        fsm = self._new_fsm()
+        for group, names in (('dialog', self.NEWBIE_DIALOG),
+                             ('battle_start', self.NEWBIE_BATTLE_START),
+                             ('special', self.NEWBIE_SPECIAL),
+                             ('battle_end', self.NEWBIE_BATTLE_END)):
+            for n in names:
+                fsm.click_delay[n] = self.NEWBIE_DELAY[group]
+
+        def on_match(f, name, pts, h, w, score):
+            if f.slow_poll:
+                f.worker.message_output('战斗结束，恢复检测')
+            f.worker.message_output(f'点击{name}')
+
+        def on_timeout(f):
+            # 长时间未匹配→可能在自动战斗中，降低检测频率
+            if not f.slow_poll:
+                f.worker.message_output('进入战斗等待模式')
+                f.slow_poll = True
+
+        def on_stuck(f):
+            # 同一按钮连续多次点击无效（画面无变化）→界面可能无响应，点击屏幕中央空白区域恢复
+            f.worker.message_output(f'警告：连续{f.stuck_fails}次点击{f.last_fail}无效，尝试点击屏幕中央恢复')
+            action.touch(action.cheat((500, 400), 80, 40), f.worker.thread_id)
+            f.stuck_fails = 0
+            f.last_fail = None
+            if f.worker.sleep_fast(1.5):
+                f.stop()
+
+        fsm.add_state('plot', targets=self.NEWBIE_ALL, on_match=on_match,
+                      match_mode='order', no_match_sleep=(0.3, 0.5),
+                      timeout=8.0, on_timeout=on_timeout,
+                      stuck_limit=5, on_stuck=on_stuck, diag_timeout=90)
+        fsm.run('plot', self.cishu_max)
+
+    # ------------------------------------------------------------
+    # 六道之门（净佛刹）自动刷本
+    def liudaofunc(self):
+        fsm = self._new_fsm()
+        fsm.click_delay = {
+            'ld_kaiqi_entry': (0.8, 1.4),
+            'ld_queding': (0.8, 1.4),
+            'ld_kaiqi_start': (1.5, 2.5),
+            'ld_xuanze_faqi': (0.8, 1.4),
+            'ld_xuanze_skill': (0.8, 1.4),
+            'ld_map_cuilian': (1.0, 1.6),
+            'ld_map_shenmi': (1.0, 1.6),
+            'ld_map_aozhan': (1.0, 1.6),
+            'ld_map_hundun': (1.0, 1.6),
+            'ld_title_shenmi': (0.8, 1.4),
+            'ld_putong': (0.8, 1.4),
+            'ld_jingying': (0.8, 1.4),
+            'ld_tiaozhan': (4.0, 7.0),
+            'ld_likai': (0.8, 1.4),
+            'ld_jiangli': (0.6, 1.0),
+            'ld_end_jiangli': (1.2, 2.0),
+            'ld_end_ji': (1.0, 1.6),
+            'queding': (0.8, 1.2),
+            'queren': (0.8, 1.2),
+        }
+        fsm._screen = None
+
+        def _monster_click_and_roi(tag_pos):
+            """由名牌顶端“普通/精英”坐标推算怪物本体点击位，并返回静态名牌文字局部 ROI。
+            名牌始终挂在怪物模型左上方，往右下偏移 (+75, +85) 落在怪物胸腹热区，
+            验证区域仍监控相对静止的名牌顶端，避免被怪物自身呼吸晃动误判生效。"""
+            tx, ty = int(tag_pos[0]), int(tag_pos[1])
+            body = (min(1060, tx + 75), min(520, ty + 85))
+            tag_roi = (max(0, tx - 25), max(0, ty - 25), 50, 50)
+            return body, tag_roi
+
+        def custom_click(f, name, pos, w=30, h=30, roi=None, verify=True):
+            """执行自定义位置点击（用于多目标随机/最右选点、返回箭头、空白关闭、结算点击）"""
+            f.slow_poll = False
+            xy = action.cheat(pos, w, h)
+            if verify:
+                # 严禁回退全屏帧差（3D 场景云雾/呼吸/公告会导致点空也误判生效）
+                if roi is None:
+                    rx = max(0, int(pos[0]) - w // 2 - 20)
+                    ry = max(0, int(pos[1]) - h // 2 - 20)
+                    roi = (rx, ry, w + 40, h + 40)
+                ok = action.click_and_verify(
+                    xy, f.worker.thread_id, f._screen, roi=roi,
+                    interrupt=lambda: not f.worker.isRunning)
+                if not f.worker.isRunning:
+                    f.stop()
+                if not ok:
+                    f.stuck_fails = f.stuck_fails + 1 if name == f.last_fail else 1
+                    f.last_fail = name
+                    if f.stuck_fails >= 5:
+                        f.worker.message_output(f'警告：连续{f.stuck_fails}次点击{name}无效，点击空白尝试恢复')
+                        action.touch(action.cheat((560, 560), 60, 20), f.worker.thread_id)
+                        f.stuck_fails = 0
+                        f.last_fail = None
+                        if f.worker.sleep_fast(1.2):
+                            f.stop()
+                    else:
+                        f.worker.message_output(f'点击 {name} 未生效（画面无变化），重试')
+                    return False
+            else:
+                action.touch(xy, f.worker.thread_id)
+            f.stuck_fails = 0
+            f.last_fail = None
+            f.last_click = name
+            dlo, dhi = f.click_delay.get(name, (0.6, 1.0))
+            if f.worker.sleep_fast(action.human_delay(dlo, dhi)):
+                f.stop()
+            return True
+
+        def on_frame(f, screen):
+            f._screen = screen
+
+        def on_match(f, name, pts, h, w, score):
+            if f.slow_poll:
+                f.worker.message_output('战斗结束，恢复检测')
+            # 1. 体力不足双帧复核
+            if name == 'notili':
+                screen2 = action.screenshot(f.worker.thread_id)
+                pts2 = (action.locate(screen2, f.worker.imgs['notili'], 0)
+                        if isinstance(screen2, np.ndarray) else [])
+                if pts2:
+                    f.worker.message_output('体力不足，六道之门脚本停止')
+                    action.alarm(2)
+                    f.stop()
+                return True
+
+            # 2. 净佛刹入口：达到次数上限时直接停留在入口页，不再开新局
+            if name == 'ld_kaiqi_entry' and f.count >= f.worker.cishu_max:
+                f.stop('六道之门次数已达上限')
+
+            # 3. 编队开启（扣60体力）：正式计次
+            if name == 'ld_kaiqi_start':
+                if f.prev_match != 'ld_kaiqi_start' or f.match_gap > 10.0:
+                    f.count += 1
+                    f.worker.message_output(f'六道之门次数：{f.count}/{f.worker.cishu_max}')
+                return None
+
+            # 4. 法器三选一（04）：随机选 1 个
+            if name == 'ld_xuanze_faqi':
+                all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_faqi'], 0)
+                pick = random.choice(all_pts) if all_pts else pts
+                btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)
+                f.worker.message_output(f'法器随机选择：{pick}（共{len(all_pts) or 1}项）')
+                custom_click(f, name, pick, w=w, h=max(10, h - 8), roi=btn_roi)
+                return True
+
+            # 5. 技能选择：4项（或最右x>=880，战后万相之赐）点最右侧；3项（开局技能）随机选
+            if name == 'ld_xuanze_skill':
+                all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_skill'], 0)
+                if not all_pts:
+                    all_pts = [pts]
+                rightmost = max(all_pts, key=lambda p: p[0])
+                if len(all_pts) >= 4 or rightmost[0] >= 880:
+                    pick = rightmost
+                    f.worker.message_output(f'技能四选一点最右侧：{pick}')
+                else:
+                    pick = random.choice(all_pts)
+                    f.worker.message_output(f'开局技能随机选择：{pick}（共{len(all_pts)}项）')
+                btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)
+                custom_click(f, name, pick, w=w, h=max(10, h - 8), roi=btn_roi)
+                return True
+
+            # 6. 选怪分流：混沌之屿有精英怪优先打精英；鏖战之屿打最右侧普通怪
+            if name == 'ld_putong':
+                title_hd = f.worker.imgs.get('ld_title_hundun')
+                jy_tpl = f.worker.imgs.get('ld_jingying')
+                if title_hd is not None and jy_tpl is not None and action.locate(f._screen, title_hd, 0):
+                    jy_pts = action.locate(f._screen, jy_tpl, 0)
+                    if jy_pts:
+                        pick = jy_pts[0]
+                        body, tag_roi = _monster_click_and_roi(pick)
+                        f.worker.message_output(f'混沌之屿优先点击精英怪：标签{pick} → 本体{body}')
+                        custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi)
+                        return True
+                all_pts = action.locate(f._screen, f.worker.imgs['ld_putong'], 0)
+                if not all_pts:
+                    all_pts = [pts]
+                # 防进岛动画抢跑：若仅检出 1 只且坐标偏左（x < 520），短暂等待后再截一帧复查，
+                # 避免右侧普通怪标签尚未淡入、瞬时粒子遮挡、或切入挑战页过渡帧时误点左侧小怪
+                if len(all_pts) == 1 and all_pts[0][0] < 520:
+                    if f.worker.sleep_fast(0.5):
+                        f.stop()
+                    screen2 = action.screenshot(f.worker.thread_id)
+                    if isinstance(screen2, np.ndarray):
+                        f._screen = screen2
+                        # 若已切入挑战页或出现离开按钮，立即交还主循环走高优先级分支
+                        for hi_name in ('ld_tiaozhan', 'ld_likai'):
+                            hi_tpl = f.worker.imgs.get(hi_name)
+                            if hi_tpl is not None and action.locate(screen2, hi_tpl, 0):
+                                return True
+                        if title_hd is not None and jy_tpl is not None and action.locate(screen2, title_hd, 0):
+                            jy_pts = action.locate(screen2, jy_tpl, 0)
+                            if jy_pts:
+                                pick = jy_pts[0]
+                                body, tag_roi = _monster_click_and_roi(pick)
+                                f.worker.message_output(f'混沌之屿复查命中精英怪：标签{pick} → 本体{body}')
+                                custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi)
+                                return True
+                        pts2 = action.locate(screen2, f.worker.imgs['ld_putong'], 0)
+                        if not pts2:
+                            return True
+                        all_pts = pts2
+                pick = max(all_pts, key=lambda p: p[0])
+                body, tag_roi = _monster_click_and_roi(pick)
+                f.worker.message_output(f'点击最右侧普通怪：标签{pick} → 本体{body}（共{len(all_pts)}只，候选{all_pts}）')
+                custom_click(f, name, body, w=36, h=42, roi=tag_roi)
+                return True
+
+            if name == 'ld_jingying':
+                body, tag_roi = _monster_click_and_roi(pts)
+                f.worker.message_output(f'点击精英怪：标签{pts} → 本体{body}')
+                custom_click(f, name, body, w=36, h=42, roi=tag_roi)
+                return True
+
+            # 7. 神秘之屿（无右下角离开按钮，如背包仿造）：点左上角返回箭头，监控静态标题变化
+            if name == 'ld_title_shenmi':
+                f.worker.message_output('神秘之屿：点击左上角返回箭头')
+                custom_click(f, name, (36, 40), w=14, h=14, roi=(60, 10, 160, 55))
+                return True
+
+            # 8. 战后获得奖励弹窗（13）：点下方空白处关闭，监控中央“获得奖励”标题消失
+            if name == 'ld_jiangli':
+                f.worker.message_output('点击空白处关闭获得奖励')
+                custom_click(f, name, (568, 565), w=120, h=30, roi=(460, 105, 220, 75))
+                return True
+
+            # 9. 关底结算（18）：第1次点击验证关闭奖励卷轴，随后交由下一帧 ld_end_ji 验证退出结算页
+            if name == 'ld_end_jiangli':
+                f.worker.message_output('关底结算：点击左侧关闭奖励卷轴')
+                custom_click(f, name, (155, 160), w=50, h=50, roi=(455, 100, 225, 70))
+                return True
+
+            if name == 'ld_end_ji':
+                f.worker.message_output('关底结算底页：点击左侧退出结算')
+                custom_click(f, name, (155, 160), w=50, h=50, roi=(75, 80, 165, 150))
+                return True
+
+            f.worker.message_output(f'六道点击：{name}({self.CLICK_NAME.get(name, name)})')
+            return None
+
+        def on_timeout(f):
+            if not f.slow_poll:
+                f.worker.message_output('进入战斗等待模式')
+                f.slow_poll = True
+
+        def on_stuck(f):
+            f.worker.message_output(
+                f'警告：连续{f.stuck_fails}次点击{f.last_fail}无效，点击空白尝试恢复')
+            action.touch(action.cheat((560, 560), 60, 20), f.worker.thread_id)
+            f.stuck_fails = 0
+            f.last_fail = None
+            if f.worker.sleep_fast(1.2):
+                f.stop()
+
+        fsm.add_state('main', targets=self.LIUDAO_TARGETS, on_match=on_match,
+                      on_frame=on_frame, match_mode='order',
+                      delay=(0.6, 1.0), no_match_sleep=(0.3, 0.6),
+                      timeout=10.0, on_timeout=on_timeout,
+                      stuck_limit=5, on_stuck=on_stuck, diag_timeout=120)
+        fsm.run('main', self.cishu_max)
+
+    # ============================================================
+    # 探索模块
+    # ============================================================
+    # 探索单刷（已接入功能列表）
+    def tansuofunc(self):
+        self._tansuo_loop(self.TansuoMode.SINGLE)
+
     class TansuoMode:
         """探索模式配置"""
         SINGLE = 0      # 单刷
-        DRIVER = 1     # 司机
-        FIGHTER = 2    # 打手
+        DRIVER = 1      # 司机
+        FIGHTER = 2     # 打手
 
     # 探索模式配置表
     TANSUO_CONFIG = {
         TansuoMode.SINGLE: {
             'count_key': 'tansuo',          # 计次图标
             'map_targets': ['kb', 'jian2', 'boss', 'jian', 'boss2', 'ts_baoxiang', 'hdjl'],
-            'menu_targets': ['tansuo', 'jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'c28', 'c5','c3', 'c4','c2',  'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'zd_tz', 'kb', 'zd_tz2', 'hdjl'],
+            'menu_targets': ['tansuo', 'jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'c28', 'c5', 'c3', 'c4', 'c2', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'zd_tz', 'kb', 'zd_tz2', 'hdjl'],
             'need_move': True,              # 需要随机移动
-            'need_exit': False,              # 需要退出探索
             'max_refresh': 3000,
-            'max_move': 3000,
         },
         TansuoMode.DRIVER: {
             'count_key': 'tansuo',
             'map_targets': ['kb', 'jian2', 'boss', 'jian', 'boss2', 'ts_baoxiang', 'hdjl'],
-            'menu_targets': ['tansuo', 'jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'c28', 'c5','c3', 'c4','c2', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'zd_tz', 'kb', 'zd_tz2', 'hdjl'],
+            'menu_targets': ['tansuo', 'jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'c28', 'c5', 'c3', 'c4', 'c2', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'zd_tz', 'kb', 'zd_tz2', 'hdjl'],
             'need_move': True,
-            'need_exit': False,
             'max_refresh': 3000,
-            'max_move': 3000,
         },
         TansuoMode.FIGHTER: {
             'count_key': 'tansuo',
-            'map_targets': ['ts_baoxiang','hdjl'],
-            'menu_targets': ['jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd','hdjl'],
+            'map_targets': ['ts_baoxiang', 'hdjl'],
+            'menu_targets': ['jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'hdjl'],
             'need_move': False,
-            'need_exit': False,
             'max_refresh': 3000,
-            'max_move': 3000,
         },
     }
 
     def _tansuo_loop(self, mode):
-        """探索主循环 - 统一的探索逻辑"""
+        """探索主循环（状态机版）：guding出现=地图界面，否则=菜单/结算界面"""
         cfg = self.TANSUO_CONFIG[mode]
-        cishu = 0
-        refresh = 0
-        last_click = ''
-        move_count = 0
-        move_directions = [(600, 520), (600, 540), (600, 520), (650, 540), (700, 520), (750, 540), (800, 520), (800, 540)]
+        fsm = self._new_fsm()
+        fsm.cfg = cfg
+        fsm.refresh = 0
+        move_directions = [(600, 520), (600, 540), (600, 520), (650, 540),
+                           (700, 520), (750, 540), (800, 520), (800, 540)]
 
-        while self.isRunning:
-            screen = action.screenshot(self.thread_id)
+        def on_frame(f, screen):
+            # 地图判定：guding 出现 → 地图界面，否则菜单/结算界面
+            want = f.worker.imgs.get('guding')
+            return 'map' if want is not None and action.locate(screen, want, 0) else 'menu'
 
-            # # 单刷专属：退出确认
-            # if mode == self.TansuoMode.SINGLE:
-            #     pts = action.locate(screen, self.imgs.get('queren', [None]), 0)
-            #     if pts:
-            #         self.message_output('确认退出')
-            #         h, w = self.imgs['queren'][0].shape[:-1]
-            #         xy = action.cheat(pts[1] if len(pts) > 1 else pts[0], w, h)
-            #         action.touch(xy, self.thread_id)
-            #         if self.sleep_fast(0.2): return
-            #         continue
+        def on_map_match(f, name, pts, h, w, score):
+            f.worker.message_output(f'点击{name}')
 
-            # 地图中小怪检测
-            if action.locate(screen, self.imgs['guding'], 0):
-                found, pts, h, w = self._find_img(screen, cfg['map_targets'])
-                if found:
-                    if cfg['need_exit'] and refresh > 3:
-                        self.message_output('重复点击过多，退出')
-                    else:
-                        self.message_output(f'点击{found}')
-                        xy = action.cheat(pts, w, h)
-                        action.touch(xy, self.thread_id)
-                        if self.sleep_fast(0.5 if 'baoxiang' in found else 0.5): return
-                    last_click = found
-                    continue
+        def on_map_no_match(f):
+            # 地图中未找到目标 → 随机移动
+            direction = random.choice(move_directions)
+            f.worker.message_output(f'移动至:{direction}')
+            action.touch(action.cheat(direction, 30, 30), f.worker.thread_id)
 
-                # 地图中未找到目标
-                if cfg['need_move']:
-                    move_count += 1
-                    direction = random.choice(move_directions)
-                    self.message_output(f'移动至:{direction}')
-                    self.message_output(f"ADB状态: {action.adb_enable[self.thread_id]}, 设备: {action.devices_tab[self.thread_id]}")
-                    xy = action.cheat(direction, 30, 30)
-                    self.message_output(f"点击坐标: {xy}")
-                    action.touch(xy, self.thread_id)
-                    if self.sleep_fast(0.5): return
-                # 检测到guding时表示在地图界面，无论是否找到目标都continue
-                # 避免在地图上时误触菜单按钮
-                continue
+        def on_menu_match(f, name, pts, h, w, score):
+            new_refresh = f.refresh + 1 if f.last_click == name else 0
+            # 计次
+            if cfg['count_key'] and name == cfg['count_key'] and new_refresh == 0:
+                f.count += 1
+                f.worker.message_output(f'探索次数：{f.count}/{f.worker.cishu_max}')
+            if new_refresh > cfg['max_refresh']:
+                f.stop('重复点击过多，退出')
+            f.refresh = new_refresh
+            f.worker.message_output(name)
 
-            # 结算/菜单界面
-            found, pts, h, w = self._find_img(screen, cfg['menu_targets'])
-            if found:
-                new_refresh = refresh + 1 if last_click == found else 0
-                # 计次
-                if cfg['count_key'] and found == cfg['count_key'] and new_refresh == 0:
-                    cishu += 1
-                    self.message_output(f'探索次数：{cishu}/{self.cishu_max}')
-                if new_refresh > cfg['max_refresh'] or cishu > self.cishu_max:
-                    self.message_output('次数已达上限')
-                    return
-                self.message_output(found)
-                xy = action.cheat(pts, w, h - 10)
-                action.touch(xy, self.thread_id)
-                t = random.randint(*self.random_time.get(found, [15, 30])) / 100
-                last_click = found
-                refresh = new_refresh
-                if self.sleep_fast(t): return
-
-    def _find_img(self, screen, targets):
-        """在screen中查找targets列表中的第一个匹配图像，返回(name, pts, h, w)或(None, None, None, None)"""
-        for name in targets:
-            if name not in self.imgs:
-                continue
-            want = self.imgs[name]
-            pts = action.locate(screen, want, 0)
-            if pts:
-                h, w = want[0].shape[:-1]
-                return name, pts[0], h, w
-        return None, None, None, None
-
-    def _match_first(self, screen, names):
-        """在screen中查找names列表中第一个匹配的图像，返回(name, pts, h, w)或(None, None, None, None)"""
-        for name in names:
-            want = self.imgs.get(name)
-            if want is None:
-                continue
-            pts = action.locate(screen, want, 0)
-            if pts:
-                h, w = want[0].shape[:-1]
-                return name, pts[0], h, w
-        return None, None, None, None
-
-    def tansuo_driver_func(self):
-        """探索组队（司机）"""
-        self._tansuo_loop(self.TansuoMode.DRIVER)
-
-    def tansuo_fighter_func(self):
-        """探索组队（打手）"""
-        self._tansuo_loop(self.TansuoMode.FIGHTER)
-
-    def tansuofunc(self):
-        """探索单刷"""
-        self._tansuo_loop(self.TansuoMode.SINGLE)
-
-
-    ########################################################
-    ########################################################
-    #   契灵单刷
-    #   操作逻辑
-    #   1.点击挑战 "qiling_tz"
-    #   2.结契失败（放弃结契）
-    #   3.结契成功（继续挑战）
-    def qilingfunc(self):
-        cishu=0
-        while self.isRunning:
-            screen=action.screenshot(self.thread_id)
-            name, pts, h, w = self._match_first(screen, self.event_list['qiling'])
-            if name is None:
-                continue
-            self.message_output(f"当前点击事件：{name}({self.click_name[name]})")
-            self.message_output(f"识别到的坐标点:{pts}")
-            if name=='qiling_tz':
-                cishu+=1
-                self.message_output('挑战次数：'+str(cishu)+'/'+str(self.cishu_max))
-            t = random.randint(*self.random_time[name]) / 100
-            if cishu > self.cishu_max:
-                self.message_output('进攻次数上限')
-                return
-            xy = action.cheat(pts, w, h-10)
-            action.touch(xy, self.thread_id)
-            if self.sleep_fast(t): return
-
-
-    #御魂司机
-    def yuhunfunc1(self):
-        img_list = ['jujue','querenyuhun','zhidao','ying','jiangli','jiangli2','jixu','zhunbei','guanbi',
-                     'tiaozhan','tiaozhan2','tiaozhan3','queding','tancha','shibai','zd_tz']
-        self._yuhun_common(img_list)
-
-    #御魂打手
-    def yuhunfunc2(self):
-        img_list = ['jujue','querenyuhun','zhidao','ying','jiangli','jiangli2','jixu','zhunbei','guanbi',
-                     'tiaozhan','tiaozhan2','tiaozhan3','queding','tancha','shibai','zd_qd']
-        self._yuhun_common(img_list)
-
-    def _yuhun_common(self, img_list):
-        cishu = 0
-        tiaozhan_set = {'tiaozhan', 'tiaozhan2', 'tiaozhan3', 'tancha', 'yj_tz', 'hd_tz'}
-
-        while self.isRunning:
-            screen = action.screenshot(self.thread_id)
-            for i in img_list:
-                want = self.imgs[i]
-                size = want[0].shape
-                h, w, ___ = size
-                target = screen
-                pts = action.locate(target, want, 0)
-                if pts:
-                    self.message_output(i)
-                    if i in tiaozhan_set:
-                        cishu += 1
-                        self.message_output(f'挑战次数：{cishu}/{self.cishu_max}')
-                        t = random.randint(500, 800) / 100
-                    else:
-                        t = random.randint(15, 30) / 100
-                    if cishu > self.cishu_max:
-                        self.message_output('进攻次数上限')
-                        return
-                    xy = action.cheat(pts[0], w, h - 10)
-                    action.touch(xy, self.thread_id)
-                    if self.sleep_fast(t):
-                        return
-                    break
-
-
-
-    #当期爬塔（大富翁）
-    def activity_func(self):
-        while self.isRunning:   #直到取消，或者出错
-            #截屏
-            screen=action.screenshot(self.thread_id)
-            for i in ['ac_qd2','ac_qd','ac_boss','ac_tz','ac_ks','ac_jl','ac_sl','ac_sz','ac_t1','ac_t2','ac_t3','ac_t4','ac_t5','ac_tc','ac_close']:
-                want=self.imgs[i]
-                size = want[0].shape
-                h, w , ___ = size
-                target=screen
-                pts=action.locate(target,want,0)
-                if not len(pts)==0:
-                    if i == 'ac_boss':#如果是boss界面 点击返回
-                        want=self.imgs['ac_tcc']
-                        size = want[0].shape
-                        h, w , ___ = size
-                        target=screen
-                        pts=action.locate(target,want,0)
-                        if not pts:
-                            self.message_output('未找到退出按钮，跳过')
-                            break
-                        t = random.randint(100, 140) / 100
-                        xy = action.cheat(pts[0], w, h-10 )
-                        self.message_output(f'点击{i}')
-                        action.touch(xy,self.thread_id)
-                        if self.sleep_fast(t): return
-                        break
-
-                    t = random.randint(100, 140) / 100
-                    xy = action.cheat(pts[0], w, h-10 )
-                    self.message_output(f'点击{i}')
-                    action.touch(xy,self.thread_id)
-                    if self.sleep_fast(t): return
-                    break
-
-    #新号 自动主线剧情
-    def aotoNewbiePlot_func(self):
-        while self.isRunning:   #直到取消，或者出错
-            #截屏
-            screen=action.screenshot(self.thread_id)
-            for i in ['t_zh','t_jump', 't_dot','t_kongbai','t_dot2','t_quick','t_dot3','t_continue','t_fight','t_reward1','t_eyes','t_question','t_win','t_end','t_dotcommon','t_preparation','t_dotmini']:
-                want=self.imgs[i]
-                size = want[0].shape
-                h, w , ___ = size
-                target=screen
-                pts=action.locate(target,want,0)
-                if not len(pts)==0:
-                    t = random.randint(100, 140) / 100
-                    xy = action.cheat(pts[0], w, h-10 )
-                    self.message_output(f'点击{i}')
-                    action.touch(xy,self.thread_id)
-                    if self.sleep_fast(t): return
-                    break
+        fsm.add_state('map', targets=cfg['map_targets'], on_match=on_map_match,
+                      on_frame=on_frame, on_no_match=on_map_no_match,
+                      match_mode='order', delay=(0.5, 0.5),
+                      no_match_sleep=(0.3, 0.6), diag_timeout=120)
+        fsm.add_state('menu', targets=cfg['menu_targets'], on_match=on_menu_match,
+                      on_frame=on_frame, match_mode='order',
+                      delay=(0.15, 0.3), diag_timeout=120)
+        fsm.run('menu', self.cishu_max)

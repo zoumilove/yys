@@ -31,11 +31,12 @@ pip install pyqt6 opencv-python numpy mss pyautogui pyinstaller
 ## Architecture / 架构
 
 ```
-main.py          # PyQt6 GUI - creates tabs, threads, handles UI events
+main.py          # PyQt6 GUI - tabs, task threads, ADB detection in background threads
 main.ui          # PyQt6 UI layout file (loaded via loadUi)
-action.py        # Core automation layer - screenshot, touch, swipe, image matching
-yys/yys.py       # Game-specific Worker class with task functions (dungeon, exploration, etc.)
+action.py        # Core automation layer (Qt-free) - screenshot, matching, verified click, diagnostics
+yys/yys.py       # TaskFSM state machine framework + game tasks (dungeon, event, newbie plot, etc.)
 yys/png/         # Template images for OpenCV matching (tiaozhan.png, jiangli.png, etc.)
+yys/templates.json  # OPTIONAL per-template config: {"模板名": {"threshold": 0.93, "roi": [x,y,w,h]}}
 config.ini       # Thread count, debug mode, game name
 yys_script.spec  # PyInstaller build spec
 ```
@@ -45,18 +46,36 @@ yys_script.spec  # PyInstaller build spec
    `main.py` 通过动态导入加载游戏模块
 2. Each tab runs a `Worker` instance in a separate QThread
    每个标签页在独立 QThread 中运行 Worker 实例
-3. Worker calls game-specific functions that use `action.py` primitives:
-   Worker 调用游戏特定函数，使用 `action.py` 底层接口：
-   - `action.screenshot(thread_id)` - capture screen (ADB or desktop) / 截图（ADB 或桌面）
-   - `action.locate(screen, template)` - find template in screen via cv2.matchTemplate / 模板匹配
+3. ADB detection/attach runs in `AdbDetectThread`/`AdbAttachThread` (background, non-blocking UI)
+   ADB 检测/绑定在后台线程执行，不阻塞界面
+4. Each task is a `TaskFSM` state machine: states = template lists + callbacks
+   每个任务是一个 TaskFSM 状态机：状态 = 关注的模板集合 + 匹配回调
+   - `on_match` - matched callback (goto/count/stop) / 匹配回调（跳转/计次/停止）
+   - `on_frame` - per-frame hook (e.g. exploration map detection) / 每帧钩子（如探索地图判定）
+   - `on_timeout` / `on_stuck` / `on_no_match` - recovery hooks / 恢复钩子
+   - Built-in: verified click, counting, diagnostics / 内置：验证点击、计次、诊断
+5. Worker uses `action.py` primitives:
+   Worker 使用 `action.py` 底层接口：
+   - `action.screenshot(thread_id)` - capture screen (ADB or desktop), returns None on failure / 截图
+   - `action.locate(screen, template)` - find template via cv2.matchTemplate / 模板匹配
+   - `action.locate_best(target, wants)` - highest-score match among templates / 多模板取最高分
+   - `action.click_and_verify(pos, tid, ref, roi)` - click, then verify screen changed (frame diff); retries on failure / 点击后用帧差验证生效，失败重试
    - `action.touch(pos, thread_id)` - click (ADB tap or pyautogui) / 点击
-   - `action.cheat(pos, w, h)` - add random offset to avoid detection / 随机偏移防检测
+   - `action.cheat(pos, w, h)` - humanized random offset / 拟人随机偏移
 
 ### Dual Backend / 双后端支持
-- **ADB mode**: Connects to Android emulator via `adb shell screencap` and `adb shell input tap`
-  **ADB 模式**: 通过 ADB 连接安卓模拟器
+- **ADB mode**: `adb exec-out screencap -p` (raw PNG, no CRLF corruption; falls back to `adb shell`) and `adb shell input swipe/tap`
+  **ADB 模式**: 优先 `adb exec-out` 截图（原始字节流），失败回退 `adb shell`
 - **Desktop mode**: Uses `mss` for screenshot and `pyautogui` for click; window must be at top-left of primary screen
   **桌面模式**: 使用 mss 截图 + pyautogui 点击，窗口需放在主屏幕左上角
+
+### Diagnostics / 诊断
+When a task has no template match for `diag_timeout` seconds (per state), the FSM:
+任务长时间无匹配（每状态 `diag_timeout` 秒）时状态机自动：
+- saves the stuck screen to `logs/diag_<时间>_t<线程>_<游戏>_<状态>.png` (next to exe when packaged) / 保存卡住画面到 logs/（打包后在 exe 同目录）
+- logs each template's best match score / 输出各模板最高匹配得分
+Use the scores to tell template drift (0.8~0.94) from a fully different screen (<0.4) and tune `templates.json` accordingly.
+用得分区分模板漂移（0.8~0.94，需重截图）和完全不同的画面（<0.4），并按需调整 templates.json。
 
 ### Game Image Templates / 游戏图像模板
 Templates in `yys/png/` are matched with 0.95 threshold. Key templates:
@@ -96,16 +115,14 @@ Disable "战斗结算个性化" in-game to prevent stuck on completion screen.
 
 ## Supported Tasks / 支持的任务
 
-Each task function is defined in `Worker.func` list with description and default count:
-每个任务函数在 `Worker.func` 列表中定义，包含描述和默认次数：
+Each task is defined in `Worker.func` list with description and default count (order matters - UI uses index):
+每个任务在 `Worker.func` 列表中定义，包含描述和默认次数（顺序即界面序号）：
 0. Screen capture (debug) / 屏幕截图（调试）
 1. 寮突 (guild battle) / 寮突（公会战）
 2. 御魂/御灵/活动爬塔 (souls/dungeon/event tower) / 御魂/御灵/活动爬塔
 3. 探索单刷 (exploration solo) / 探索单刷
 4. 契灵单刷 (soul summoning solo) / 契灵单刷
-5. 御魂司机 (souls driver) / 御魂司机
-6. 御魂打手 (souls fighter) / 御魂打手
-7. 探索组队司机 (exploration driver) / 探索组队司机
-8. 探索组队打手 (exploration fighter) / 探索组队打手
-9. 当期爬塔（大富翁）(current event tower / Rich Man) / 当期爬塔（大富翁）
-10. 新号自动主线剧情 (auto newbie main story) / 新号自动主线剧情
+5. 新号自动主线剧情 (auto newbie main story) / 新号自动主线剧情
+
+Exploration driver/fighter (探索组队司机/打手) exists as `Worker._tansuo_loop(mode)` + `TANSUO_CONFIG` (FSM-based) but is not wired into `Worker.func`; add `{'description': ..., 'func_name': lambda: self._tansuo_loop(Worker.TansuoMode.DRIVER), 'count_default': 200}` entries to re-enable.
+探索组队（司机/打手）已重构为 FSM（`_tansuo_loop` + `TANSUO_CONFIG`）但未接入功能列表；需要时在 `Worker.func` 中按上述格式添加条目即可。

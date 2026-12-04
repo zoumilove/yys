@@ -1,387 +1,839 @@
-import cv2,time,os,random,sys,mss,copy,subprocess,pyautogui
-import numpy
-from PyQt6.QtWidgets import QMessageBox,QPushButton
+# -*- coding: utf-8 -*-
+"""action.py - 核心自动化层
+截图（ADB/桌面双后端）、模板匹配（灰度+多尺度+峰值提取）、拟人化点击、
+点击有效性验证（帧差）、卡死诊断工具。本模块不依赖 Qt，可独立测试。
 
-# 获取资源基础路径（兼容打包后的exe）
+模板结构: want = [img(RGB ndarray), 阈值, 名称, roi(x,y,w,h)|None]
+可选每模板配置: {game}/templates.json
+    {"模板名": {"threshold": 0.93, "roi": [x, y, w, h]}}
+"""
+import copy
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+import cv2
+import mss
+import numpy as np
+import pyautogui
+
+# ============================================================
+# 路径工具
+# ============================================================
+
 def get_base_path():
+    """资源基础路径（兼容 PyInstaller 打包后的 exe）"""
     if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
         return sys._MEIPASS
     return os.path.dirname(os.path.abspath(__file__))
 
-#global variables
-devices_tab=[None]
-adb_enable=[False]
-adb_path=None
-scalar=False
-scaling_factor=1
-monitor=None
-sct_instance=None  # MSS实例缓存
-_imgs_cache={}     # 图片模板全局缓存
-#截屏，并裁剪以加速
-upleft = (0, 0)
-downright = (1136, 700)
-#默认桌面版
-if sys.platform=='darwin':
-    scalar=True
-    scaling_factor=1/2
-else:
-    scalar=False
-    scaling_factor=1
-a,b = upleft
-c,d = downright
-monitor = {"top": b, "left": a, "width": c, "height": d}
 
-#initialization thread
+def get_data_path():
+    """可写数据路径：打包后 _MEIPASS 是只读临时目录，日志等写入 exe 所在目录"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return get_base_path()
+
+
+# ============================================================
+# 全局状态
+# ============================================================
+pyautogui.FAILSAFE = False
+devices_tab = [None]          # 每个线程绑定的ADB设备序列号
+adb_enable = [False]          # 每个线程是否使用ADB截图
+adb_path = None
+ADB_IS_MUMU = False           # 当前adb是否来自MuMu（决定是否做端口扫描）
+scalar = False
+scaling_factor = 1
+monitor = {"top": 0, "left": 0, "width": 1136, "height": 700}
+sct_instance = None           # MSS实例缓存
+_imgs_cache = {}              # 游戏模板缓存 {game_name: {name: [img, thr, name, roi]}}
+_scale_cache = {}             # (模板名, 目标尺寸) → 最佳缩放比例
+_scale_retry_cd = {}          # 灰度区多尺度重试冷却时间
+PRESS_DURATION = True         # True=swipe模拟按压时长，False=直接tap
+
+
 def init_thread_variable(nthread):
-    global devices_tab,adb_enable
-    devices_tab=[None]*nthread
-    adb_enable=[False]*nthread
+    global devices_tab, adb_enable
+    devices_tab = [None] * nthread
+    adb_enable = [False] * nthread
 
-def startup(window):
-    global scalar,scaling_factor,monitor,adb_enable,adb_path,devices_tab
-    thread_id=window.tabWidget.currentIndex()
-    textBrowser=window.tab[thread_id].textBrowser
-    pushButton_restart=window.tab[thread_id].pushButton_restart
-    #检测ADB
-    if sys.platform=='win32':
-        textBrowser.append('检测模拟器')
-        mumu_paths=[
-            "D:\\mumu\\MuMuPlayer\\nx_main\\adb.exe",
-            "C:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe",
-            "D:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe",
-        ]
-        ld_path="C:\\leidian\\LDPlayer9\\adb.exe"
-        if os.path.isfile(ld_path):
-            textBrowser.append('检测到雷电模拟器')
-            adb_path=ld_path
-        else:
-            mumu_path=next((p for p in mumu_paths if os.path.isfile(p)), None)
-            if mumu_path:
-                textBrowser.append('检测到MuMu模拟器')
-                adb_path=mumu_path
-                #自动扫描MuMu端口（起始端口不固定，每个实例+32，扫描42个）
-                from PyQt6.QtWidgets import QApplication
-                connected = False
-                for port in range(16384, 16384+32*42, 32):
-                    mumu_ip='127.0.0.1:'+str(port)
-                    comm=[adb_path,'connect',mumu_ip]
+
+def _update_monitor():
+    """按平台更新桌面截屏区域/缩放（macOS mss 半DPI缩放）"""
+    global scalar, scaling_factor, monitor
+    scalar = (sys.platform == 'darwin')
+    scaling_factor = 1 / 2 if scalar else 1
+    monitor = {"top": 0, "left": 0, "width": 1136, "height": 750 if scalar else 700}
+
+
+# 模块加载时即按平台初始化（macOS半DPI缩放），否则macOS首次启动截屏区域错误
+_update_monitor()
+
+
+# ============================================================
+# ADB 检测与设备管理
+# ============================================================
+
+def _port_open(ip, port, timeout=0.3):
+    """TCP连接测试，判断端口是否开放（本地回环上比adb connect快几个数量级）"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        result = s.connect_ex((ip, port))
+        s.close()
+        return result == 0
+    except OSError:
+        return False
+
+
+def _find_mumu_adb_from_registry():
+    """从注册表卸载信息查找MuMu安装目录下的adb.exe（处理自定义安装路径）"""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    uninstall_keys = [
+        r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        r'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+    ]
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for uninst in uninstall_keys:
+            try:
+                key = winreg.OpenKey(root, uninst)
+            except OSError:
+                continue
+            try:
+                n = winreg.QueryInfoKey(key)[0]
+                for i in range(n):
                     try:
-                        out=subprocess.run(comm,shell=False,capture_output=True,check=False,timeout=1)
-                        out_str=out.stdout.decode('utf-8')
-                    except subprocess.TimeoutExpired:
+                        sub_name = winreg.EnumKey(key, i)
+                    except OSError:
                         continue
-                    if 'connected' in out_str.lower() and 'cannot' not in out_str.lower():
-                        textBrowser.append(f'成功连接 MuMu 端口 {port}')
-                        connected = True
-                        break
-                    QApplication.processEvents()  # 保持UI响应
-                if not connected:
-                    textBrowser.append('未找到可用的MuMu模拟器端口')
-            else:
-                #无模拟器
-                textBrowser.append('未找到ADB安装路径，尝试使用PATH启动ADB')
-                adb_path='adb'
-                out=''
-    else:
-        adb_path='adb'
+                    try:
+                        with winreg.OpenKey(key, sub_name) as sub:
+                            disp = winreg.QueryValueEx(sub, 'DisplayName')[0]
+                            if 'mumu' not in str(disp).lower():
+                                continue
+                            loc = winreg.QueryValueEx(sub, 'InstallLocation')[0]
+                            if not loc:
+                                continue
+                            for rel in ('shell\\adb.exe', 'nx_main\\adb.exe'):
+                                p = os.path.join(loc, rel)
+                                if os.path.isfile(p):
+                                    return p
+                    except OSError:
+                        continue
+            finally:
+                winreg.CloseKey(key)
+    return None
 
-    if len(adb_path)>0:
-        comm=[adb_path,'devices']
-        #textBrowser.append(comm)
+
+def find_adb(log=print):
+    """查找adb路径：雷电/MuMu已知路径 → 注册表 → PATH。返回路径或None"""
+    global adb_path, ADB_IS_MUMU
+    if sys.platform != 'win32':
+        adb_path = 'adb'
+        return adb_path
+    ld_path = "C:\\leidian\\LDPlayer9\\adb.exe"
+    if os.path.isfile(ld_path):
+        log('检测到雷电模拟器')
+        adb_path = ld_path
+        ADB_IS_MUMU = False
+        return adb_path
+    mumu_paths = [
+        "D:\\mumu\\MuMuPlayer\\nx_main\\adb.exe",
+        "C:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe",
+        "D:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe",
+    ]
+    mumu_path = next((p for p in mumu_paths if os.path.isfile(p)), None)
+    if not mumu_path:
+        mumu_path = _find_mumu_adb_from_registry()
+        if mumu_path:
+            log(f'从注册表找到MuMu ADB: {mumu_path}')
+    if mumu_path:
+        log('检测到MuMu模拟器')
+        adb_path = mumu_path
+        ADB_IS_MUMU = True
+        return adb_path
+    log('未找到ADB安装路径，尝试使用PATH启动ADB')
+    found = shutil.which('adb')
+    adb_path = found or 'adb'
+    if found:
+        log(f'从PATH找到ADB: {found}')
+    return adb_path
+
+
+def _netstat_candidates(ports):
+    """从netstat输出提取监听候选端口，按端口去重保序"""
+    try:
+        ns = subprocess.run(['netstat', '-ano'], capture_output=True, text=True, timeout=3)
+    except Exception:
+        return []
+    candidates, seen = [], set()
+    for line in ns.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        addr = parts[1]
+        if ':' not in addr:
+            continue
+        ip_part, port_part = addr.rsplit(':', 1)
         try:
-            out=subprocess.run(comm,capture_output=True,timeout=1)
-            out=out.stdout.decode('utf-8')
-        except:
-            textBrowser.append('ADB error')
-            out=''
-        textBrowser.append(out)
-        out=out.splitlines()
-    #识别有效ADB设备
-    devices=[]
-    if len(out)>2:
-        #check number of devices
-        for device in out:
-            device=device.split()
-            if len(device)==2 and not 'offline' in device[1]:
-                devices.append(device[0])
-    #存在ADB设备
-    if len(devices)>0:
-        #如果存在多个ADB设备，选择其中一个
-        if len(devices)==1:
-            device=devices[0]
-        else:
-            #popup window
-            msg_box = QMessageBox()
-            msg_box.setText("选择安卓设备")
-            # Change the button texts
-            for device in devices:
-                button = QPushButton(device)
-                msg_box.addButton(button, QMessageBox.ButtonRole.ActionRole)
-            result = msg_box.exec()
-            device=devices[result-2]
-        textBrowser.append('监测到ADB设备，默认使用安卓截图')
-        devices_tab[thread_id]=device
-        adb_enable[thread_id]=True
-        #change resolution
-        screen=screenshot(thread_id)
-        if not (isinstance(screen, int) and screen == -1):
-            w=screen.shape[0]
-            h=screen.shape[1]
-            textBrowser.append('使用设备：'+device)
-            window.tabWidget.setTabText(thread_id, '设备'+str(thread_id+1)+'：'+device)
-            pushButton_restart.setText('断开ADB')
-        else:
-            #截屏失败
-            textBrowser.append('截屏失败，断开ADB')
-            devices_tab[thread_id]=None
-            adb_enable[thread_id]=False
-            return
-        textBrowser.append('原始分辨率：'+str(w)+'x'+str(h))
-        if (w==640 and h==1136) or (h==640 and w==1136):
-            textBrowser.append('无需修改分辨率')
-        else:
-            if w>h:
-                comm=[adb_path,"-s",device,"shell","wm","size","1136x640"]
-                subprocess.run(comm,shell=False)
-                textBrowser.append('修改成桌面版分辨率: 1136x640')
-            elif w<=h:
-                comm=[adb_path,"-s",device,"shell","wm","size","640x1136"]
-                subprocess.run(comm,shell=False)
-                textBrowser.append('修改成桌面版分辨率: 640x1136')
-    else:
-        textBrowser.append('未监测到ADB设备，默认使用桌面版')
-        textBrowser.append('请把桌面版窗口移动到第一个屏幕的左上角')
-        adb_enable[thread_id]=False
-        pyautogui.FAILSAFE=False
+            port = int(port_part)
+        except ValueError:
+            continue
+        if port not in ports or port in seen:
+            continue
+        ip = ip_part.strip('[]')
+        if ip in ('0.0.0.0', '::', '::1', '*'):
+            ip = '127.0.0.1'
+        seen.add(port)
+        candidates.append((ip, port))
+    return candidates
 
-    #检测系统
-    if sys.platform=='darwin' and not adb_enable[thread_id]:
-        scalar=True
-        scaling_factor=1/2
-    else:
-        scalar=False
-        scaling_factor=1
 
-    #截屏，并裁剪以加速
-    upleft = (0, 0)
-    if scalar==True:
-        downright = (1136,750)
+def connect_ports(log=print):
+    """MuMu端口发现：netstat预筛 + TCP并行探测 + adb connect。返回是否有连接成功"""
+    if not adb_path or not ADB_IS_MUMU:
+        return False
+    # 先启动adb server（首次启动慢，给足超时；后续connect才能快速返回）
+    try:
+        subprocess.run([adb_path, 'start-server'], capture_output=True, check=False, timeout=10)
+    except Exception:
+        pass
+    # 16384起+32共42个实例端口，另加老版MuMu 7555
+    mumu_ports = set(range(16384, 16384 + 32 * 42, 32)) | {7555}
+    candidates = _netstat_candidates(mumu_ports)
+    if not candidates:
+        # netstat未发现→全量扫描所有候选端口兜底
+        log('netstat未发现监听端口，全量扫描MuMu端口...')
+        candidates = [('127.0.0.1', p) for p in sorted(mumu_ports)]
+    # TCP预检测：并行探测开放端口，只对开放端口执行adb connect（防火墙丢包时串行探测很慢）
+    if len(candidates) > 5:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            flags = ex.map(lambda c: _port_open(c[0], c[1]), candidates)
+            open_candidates = [c for c, ok in zip(candidates, flags) if ok]
     else:
-        downright = (1136, 700)
-    a,b = upleft
-    c,d = downright
-    monitor = {"top": b, "left": a, "width": c, "height": d}
+        open_candidates = [c for c in candidates if _port_open(c[0], c[1])]
+    log(f'开放端口: {[f"{ip}:{port}" for ip, port in open_candidates]}')
+    if not open_candidates:
+        log('所有候选端口均未开放，跳过adb连接')
+    connected = False
+    for ip, port in open_candidates:
+        mumu_ip = f'{ip}:{port}'
+        try:
+            out = subprocess.run([adb_path, 'connect', mumu_ip], shell=False,
+                                 capture_output=True, check=False, timeout=2)
+            out_str = (out.stdout + out.stderr).decode('utf-8', errors='replace')
+        except Exception:
+            out_str = 'timeout'
+        if 'connected' in out_str.lower() and 'cannot' not in out_str.lower():
+            log(f'成功连接 MuMu 端口 {mumu_ip}')
+            connected = True
+            # 不break：多开时连接所有实例，后续弹窗可逐个选择设备
+        else:
+            # 打印失败原因，便于定位端口问题
+            err = ' '.join(out_str.strip().splitlines())[:60]
+            log(f'端口 {mumu_ip} 连接失败: {err}')
+    if not connected:
+        log('未找到可用的MuMu模拟器端口')
+        log('提示：请在MuMu模拟器 设置→其他 中开启"ADB调试"，并确保模拟器已启动')
+    return connected
 
-def reset_resolution(window):
-    thread_id = window.tabWidget.currentIndex()
-    textBrowser=window.tab[thread_id].textBrowser
-    pushButton_restart=window.tab[thread_id].pushButton_restart
-    if adb_enable[thread_id]:
-        textBrowser.append('重置安卓分辨率')
-        comm=[adb_path,"-s",devices_tab[thread_id],"shell","wm","size","reset"]
-        subprocess.run(comm,shell=False)
-        #remove device info
-        devices_tab[thread_id]=None
-        adb_enable[thread_id]=False
-        #日志更新
-        textBrowser.append('已断开连接')
-        window.tabWidget.setTabText(thread_id, '设备'+str(thread_id+1)+'：桌面版')
-        pushButton_restart.setText('连接ADB')
+
+def list_devices(log=print):
+    """adb devices → 有效设备序列号列表"""
+    if not adb_path:
+        return []
+    try:
+        # 首次运行adb会先启动server，给足超时避免误报ADB error
+        out = subprocess.run([adb_path, 'devices'], capture_output=True, timeout=10)
+        out_str = out.stdout.decode('utf-8', errors='replace')
+    except Exception:
+        log('ADB error')
+        return []
+    log(out_str)
+    devices = []
+    for line in out_str.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and 'offline' not in parts[1]:
+            devices.append(parts[0])
+    return devices
+
+
+def device_short_name(serial):
+    """设备显示名：雷电/MuMu等 ip:port 序列号只显示端口号（127.0.0.1:5555 → 5555），其余原样"""
+    host, sep, port = serial.rpartition(':')
+    if sep and host and port.isdigit():
+        return port
+    return serial
+
+
+def attach_device(thread_id, serial, log=print):
+    """绑定线程到ADB设备：验证截图、按需修改分辨率。成功返回True"""
+    global scalar, scaling_factor
+    devices_tab[thread_id] = serial
+    adb_enable[thread_id] = True
+    screen = screenshot(thread_id)
+    if not isinstance(screen, np.ndarray):
+        devices_tab[thread_id] = None
+        adb_enable[thread_id] = False
+        log('截屏失败，断开ADB')
+        return False
+    h, w = screen.shape[:2]
+    log(f'使用设备：{device_short_name(serial)}')
+    log(f'原始分辨率：{w}x{h}')
+    if {w, h} == {640, 1136}:
+        log('无需修改分辨率')
+    else:
+        size = '1136x640' if w > h else '640x1136'
+        try:
+            subprocess.run([adb_path, '-s', serial, 'shell', 'wm', 'size', size],
+                           shell=False, timeout=10)
+        except Exception as e:
+            devices_tab[thread_id] = None
+            adb_enable[thread_id] = False
+            log(f'修改分辨率失败，断开ADB：{e}')
+            return False
+        log(f'修改成桌面版分辨率: {size}')
+    # ADB模式无需macOS缩放补偿
+    scalar = False
+    scaling_factor = 1
+    return True
+
+
+def reset_resolution(thread_id):
+    """断开ADB并重置设备分辨率，返回日志消息列表"""
+    msgs = []
+    if not adb_enable[thread_id]:
+        return msgs
+    msgs.append('重置安卓分辨率')
+    try:
+        subprocess.run([adb_path, '-s', devices_tab[thread_id], 'shell', 'wm', 'size', 'reset'],
+                       shell=False, timeout=10)
+    except Exception:
+        msgs.append('重置分辨率命令执行失败')
+    devices_tab[thread_id] = None
+    adb_enable[thread_id] = False
+    msgs.append('已断开连接')
+    _update_monitor()
+    return msgs
+
+
+def use_desktop(thread_id):
+    """切换到桌面版模式"""
+    devices_tab[thread_id] = None
+    adb_enable[thread_id] = False
+    _update_monitor()
+
+
+# ============================================================
+# 截图
+# ============================================================
+
+def _subprocess_kwargs():
+    """Windows下隐藏子进程窗口"""
+    if sys.platform == 'win32':
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        return {"startupinfo": startupinfo,
+                "creationflags": subprocess.CREATE_NO_WINDOW,
+                "start_new_session": True}
+    return {}
+
+
+def _adb_screenshot(serial):
+    """ADB截图：优先exec-out（原始PNG字节流，快且无CRLF污染），失败回退shell方式"""
+    invis = _subprocess_kwargs()
+    out = b''
+    try:
+        res = subprocess.run([adb_path, '-s', serial, 'exec-out', 'screencap', '-p'],
+                             shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             timeout=10, **invis)
+        out = res.stdout
+    except Exception:
+        out = b''
+    if not out:
+        try:
+            res = subprocess.run([adb_path, '-s', serial, 'shell', 'screencap', '-p'],
+                                 shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 timeout=10, **invis)
+            out = res.stdout
+        except Exception:
+            out = b''
+    if not out:
+        return None
+    # 先按原始字节解码（PNG二进制流中天然含有\r\n，提前replace会破坏数据）
+    screen = cv2.imdecode(np.frombuffer(out, np.uint8), cv2.IMREAD_COLOR)
+    if screen is None and b'\r\n' in out:
+        # 解码失败才尝试CRLF污染兜底
+        screen = cv2.imdecode(np.frombuffer(out.replace(b'\r\n', b'\n'), np.uint8),
+                              cv2.IMREAD_COLOR)
+    return screen
+
 
 def screenshot(thread_id):
-    #ADB截屏
-    if adb_enable[thread_id]:
-        if not devices_tab[thread_id]:
-            return -1
-        comm=[adb_path,"-s",devices_tab[thread_id],"shell","screencap","-p"]
-        #隐藏终端窗口
-        if sys.platform=='win32':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            creationflags = subprocess.CREATE_NO_WINDOW
-            invisibledict = {
-                "startupinfo": startupinfo,
-                "creationflags": creationflags,
-                "start_new_session": True,
-            }
-            image_bytes = subprocess.run(comm,shell=False,stdout=subprocess.PIPE,stderr=subprocess.PIPE,**invisibledict)
-        else:
-            image_bytes = subprocess.run(comm,shell=False,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-        image_bytes=image_bytes.stdout
-        image_array=numpy.frombuffer(image_bytes, numpy.uint8)
-        #sometime numpy returns empty
-        if image_array.size != 0:
-            screen=cv2.imdecode(image_array,cv2.IMREAD_COLOR)
-        else:
-            screen=None
-        if screen is None:
-            image_bytes = image_bytes.replace(b'\r\n', b'\n')
-            image_array=numpy.frombuffer(image_bytes, numpy.uint8)
-            if image_array.size == 0:
-                #截图失败
-                return -1
-            else:
-                screen = cv2.imdecode(image_array,cv2.IMREAD_COLOR)
+    """截取当前线程对应屏幕（ADB或桌面），返回RGB ndarray，失败返回None"""
+    if adb_enable[thread_id] and devices_tab[thread_id]:
+        screen = _adb_screenshot(devices_tab[thread_id])
     else:
-        #桌面版截屏（复用MSS实例）
         global sct_instance
         if sct_instance is None:
             sct_instance = mss.mss()
-        if scalar:
-            #shrink monitor to half due to macOS default DPI scaling
-            monitor2=copy.deepcopy(monitor)
-            monitor2["width"]=int(monitor2["width"]*scaling_factor)
-            monitor2["height"]=int(monitor2["height"]*scaling_factor)
-            screen=sct_instance.grab(monitor2)
-            screen = numpy.array(screen)
-            #MuMu助手默认拉伸4/3倍
-            screen = cv2.resize(screen, (int(screen.shape[1]*0.75), int(screen.shape[0]*0.75)),
-                                interpolation = cv2.INTER_LINEAR)
-        else:
-            screen = numpy.array(sct_instance.grab(monitor))
-
-    #all else failed
+        try:
+            if scalar:
+                # macOS默认DPI缩放：缩小截屏区域后拉伸回原尺寸
+                m = copy.deepcopy(monitor)
+                m["width"] = int(m["width"] * scaling_factor)
+                m["height"] = int(m["height"] * scaling_factor)
+                screen = np.array(sct_instance.grab(m))
+                # MuMu助手默认拉伸4/3倍
+                screen = cv2.resize(screen,
+                                    (int(screen.shape[1] * 0.75), int(screen.shape[0] * 0.75)),
+                                    interpolation=cv2.INTER_LINEAR)
+            else:
+                screen = np.array(sct_instance.grab(monitor))
+        except Exception:
+            screen = None
     if screen is None:
-        return screen
-    # mss returns BGRA (4 channels) on Windows, need to convert properly
+        return None
+    # mss在部分平台返回BGRA 4通道
     if len(screen.shape) == 3 and screen.shape[2] == 4:
         screen = cv2.cvtColor(screen, cv2.COLOR_BGRA2BGR)
-    screen = cv2.cvtColor(screen, cv2.COLOR_BGR2RGB)
-    return screen
+    return cv2.cvtColor(screen, cv2.COLOR_BGR2RGB)
 
-#在背景查找目标图片，并返回查找到的结果坐标列表，target是背景，want是要找目标
-def locate(target,want, show=bool(0), msg=bool(0)):
-    loc_pos=[]
-    want_img,treshold,c_name=want[0],want[1],want[2]
+
+# ============================================================
+# 点击有效性验证（帧差）
+# ============================================================
+
+def frame_diff(a, b, roi=None):
+    """两帧差异比例(0~1)：灰度差>25的像素占比。roi=(x,y,w,h)仅比较该区域。
+    形状不同或输入非法时返回1.0（视为已变化）"""
+    if (a is None or b is None or not isinstance(a, np.ndarray)
+            or not isinstance(b, np.ndarray) or a.shape != b.shape):
+        return 1.0
+    if roi is not None:
+        x, y, w, h = roi
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(a.shape[1], x + w), min(a.shape[0], y + h)
+        if x1 <= x0 or y1 <= y0:
+            return 1.0
+        a, b = a[y0:y1, x0:x1], b[y0:y1, x0:x1]
+    ga = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+    gb = cv2.cvtColor(b, cv2.COLOR_RGB2GRAY)
+    diff = cv2.absdiff(ga, gb)
+    return float(np.count_nonzero(diff > 25)) / diff.size
+
+
+def click_and_verify(pos, thread_id, ref, roi=None, timeout=3.0, retries=2,
+                     poll=0.25, threshold=0.003, interrupt=None):
+    """点击并验证画面变化（点击生效的客观判据）：
+    点击后轮询截图与参考帧比对，画面变化即认为生效；超时未变则重新点击。
+    interrupt: 可调用对象，返回True时立即中止（用于响应停止按钮）。
+    返回True=点击生效，False=超时/被中断。"""
+    for attempt in range(retries + 1):
+        if interrupt is not None and interrupt():
+            return False
+        touch(pos, thread_id)
+        # 首次尝试给足超时（覆盖慢加载场景），后续重试减半（尽快完成重试轮次）
+        deadline = time.time() + (timeout if attempt == 0 else timeout * 0.5)
+        cur = None
+        while time.time() < deadline:
+            if interrupt is not None and interrupt():
+                return False
+            time.sleep(poll)
+            cur = screenshot(thread_id)
+            if isinstance(cur, np.ndarray) and frame_diff(ref, cur, roi) >= threshold:
+                return True
+        if isinstance(cur, np.ndarray):
+            ref = cur  # 点击无效：以当前画面为新的参考帧再试
+    return False
+
+
+# ============================================================
+# 模板匹配
+# ============================================================
+
+def _match_scaled(target, want_img, scale):
+    """按比例缩放模板并匹配，返回(result, scale)；缩放后尺寸非法时返回(None, scale)"""
+    if abs(scale - 1.0) < 1e-3:
+        return cv2.matchTemplate(target, want_img, cv2.TM_CCOEFF_NORMED), scale
+    h, w = want_img.shape[:2]
+    nh, nw = int(h * scale), int(w * scale)
+    if nh < 8 or nw < 8 or nh > target.shape[0] or nw > target.shape[1]:
+        return None, scale
+    resized = cv2.resize(want_img, (nw, nh),
+                         interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    return cv2.matchTemplate(target, resized, cv2.TM_CCOEFF_NORMED), scale
+
+
+def _locate_core(target, want_img, treshold, c_name, first_only=False):
+    """核心匹配：多尺度灰度区重试 + 峰值迭代提取，
+    返回(位置列表[[x,y]...], 最高得分, 实际模板高, 实际模板宽)——后两项为缩放后的尺寸。
+    target需为灰度图（灰度匹配速度快3倍，UI按钮靠形状/对比度识别，实测不损失精度）。
+    first_only=True 只提取首个峰值（locate_best/first/scores 只用第一个命中，
+    跳过多峰值迭代的清零开销）"""
+    loc_pos = []
+    want_gray = cv2.cvtColor(want_img, cv2.COLOR_RGB2GRAY)
+    # 优先使用缓存的缩放比例（按模板名+屏幕尺寸缓存，避免桌面/ADB不同分辨率互相污染）
+    cache_key = (c_name, target.shape)
+    scale = _scale_cache.get(cache_key, 1.0)
+    h, w = want_img.shape[:2]
+    if abs(scale - 1.0) > 1e-3:
+        h, w = int(h * scale), int(w * scale)
+    result, scale = _match_scaled(target, want_gray, scale)
+    if result is None:
+        return loc_pos, 0.0, h, w
+    best = cv2.minMaxLoc(result)[1]
+    # 缓存比例失效时回退1.0，并清除失效缓存——
+    # 否则此后每帧都先按失效比例匹配再回退，重复两次匹配
+    if best < treshold and abs(scale - 1.0) > 1e-3:
+        _scale_cache.pop(cache_key, None)
+        result, scale = _match_scaled(target, want_gray, 1.0)
+        best = cv2.minMaxLoc(result)[1]
+        h, w = want_img.shape[:2]
+    # 灰度区（0.4~阈值）：尝试其他缩放比例，应对模拟器缩放漂移
+    # 失败后2秒冷却，避免无匹配画面反复多尺度匹配拖慢循环
+    if treshold > best >= 0.4 and time.time() - _scale_retry_cd.get(cache_key, 0) > 2:
+        best_scale, best_result, best_score = scale, result, best
+        for s in (0.95, 1.05, 0.9, 1.1, 0.85, 1.15):
+            if abs(s - scale) < 1e-3:
+                continue
+            r, _ = _match_scaled(target, want_gray, s)
+            if r is None:
+                continue
+            sc = cv2.minMaxLoc(r)[1]
+            if sc > best_score:
+                best_result, best_scale, best_score = r, s, sc
+        if best_score >= treshold:
+            # 采纳新比例并同步更新返回得分（旧代码此处漏更新best，导致得分比较失真）
+            result, scale, best = best_result, best_scale, best_score
+            _scale_cache[cache_key] = scale
+            _scale_retry_cd.pop(cache_key, None)
+            h2, w2 = want_img.shape[:2]
+            h, w = int(h2 * scale), int(w2 * scale)
+        else:
+            _scale_retry_cd[cache_key] = time.time()
+    # 峰值迭代提取：每次取全局最高分位置（即匹配区域真实中心），就地清零邻域后继续，
+    # 避免旧版聚类算法返回漂移的采样点。
+    # 注意：matchTemplate结果坐标本身就是屏幕像素坐标，中心点无需再换算
+    # result在本函数内已无其他用途，直接就地修改，省去每帧每模板MB级的copy
+    search = result
+    while True:
+        min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(search)
+        if max_val < treshold:
+            break
+        x = max_loc[0] + int(w / 2)
+        y = max_loc[1] + int(h / 2)
+        loc_pos.append([x, y])
+        if first_only:
+            break
+        # 零化已提取区域，防止同一按钮重复检出
+        x0 = max(0, max_loc[0] - w // 2)
+        y0 = max(0, max_loc[1] - h // 2)
+        x1 = min(search.shape[1], max_loc[0] + w // 2)
+        y1 = min(search.shape[0], max_loc[1] + h // 2)
+        search[y0:y1, x0:x1] = -1
+    return loc_pos, best, h, w
+
+
+def _apply_roi(target, want_img, roi):
+    """按ROI裁剪目标画面，返回(裁剪后画面, 坐标偏移)。ROI越界或小于模板时退化为全图"""
+    if roi is None:
+        return target, (0, 0)
+    rx, ry, rw, rh = roi
+    if (rx < 0 or ry < 0 or rx + rw > target.shape[1] or ry + rh > target.shape[0]
+            or want_img.shape[0] > rh or want_img.shape[1] > rw):
+        return target, (0, 0)
+    return target[ry:ry + rh, rx:rx + rw], (rx, ry)
+
+
+def locate(target, want, show=bool(0), msg=bool(0)):
+    """在背景查找目标图片，返回坐标列表[[x,y]...]。want格式: [img, 阈值, 名称, roi?]"""
+    loc_pos = []
+    want_img, treshold, c_name = want[0], want[1], want[2]
+    roi = want[3] if len(want) > 3 else None
     if target is None or want_img is None:
         return loc_pos
-    if not isinstance(target, numpy.ndarray) or not isinstance(want_img, numpy.ndarray):
+    if not isinstance(target, np.ndarray) or not isinstance(want_img, np.ndarray):
         return loc_pos
-    result=cv2.matchTemplate(target,want_img,cv2.TM_CCOEFF_NORMED)
-    location=numpy.where(result>=treshold)
-    #textBrowser.append(location)
+    if want_img.shape[0] > target.shape[0] or want_img.shape[1] > target.shape[1]:
+        return loc_pos
 
-    if msg:  #显示正式寻找目标名称，调试时开启
-        print(c_name,'searching... ')
+    if msg:  # 显示正式寻找目标名称，调试时开启
+        print(c_name, 'searching... ')
 
-    h,w=want_img.shape[:-1]
+    work_target, offset = _apply_roi(target, want_img, roi)
+    target_gray = cv2.cvtColor(work_target, cv2.COLOR_RGB2GRAY)
+    loc_pos, _, _, _ = _locate_core(target_gray, want_img, treshold, c_name)
+    if offset != (0, 0):
+        loc_pos = [[x + offset[0], y + offset[1]] for x, y in loc_pos]
 
-    n,ex,ey=1,0,0
-    for pt in zip(*location[::-1]):    #其实这里经常是空的
-        x,y=pt[0]+int(w/2),pt[1]+int(h/2)
-        if (x-ex)+(y-ey)<15:  #去掉邻近重复的点
-            continue
-        ex,ey=x,y
+    if msg:
+        for x, y in loc_pos:
+            print(c_name, 'we find it !!! ,at', x, y)
 
-        if msg:
-            print(c_name,'we find it !!! ,at',x,y)
-
-        x,y=int(x),int(y)
-            
-        loc_pos.append([x,y])
-
-    if show:  #在图上显示寻找的结果，调试时开启
+    if show:  # 在图上显示寻找的结果，调试时开启
         print(f'Debug: locate {c_name}, found {len(loc_pos)} matches')
-        cv2.imshow('we get',target)
+        cv2.imshow('we get', target)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
-
-    if len(loc_pos)==0:
-        #textBrowser.append(c_name,'not find')
-        pass
 
     return loc_pos
 
 
-#按【文件内容，匹配精度，名称】格式批量加载要查找的目标图片，精度统一为0.95，名称为文件名
+def locate_best(target, wants):
+    """在多个模板中查找得分最高的匹配，返回(name,[x,y],h,w,score)或None
+    wants格式: [(name, want), ...]，want为load_imgs中的[img, treshold, c_name, roi?]条目"""
+    if target is None or not isinstance(target, np.ndarray):
+        return None
+    target_gray = cv2.cvtColor(target, cv2.COLOR_RGB2GRAY)  # 全模板共享一次灰度转换
+    best = None  # (score, name, x, y, h, w)
+    for name, want in wants:
+        want_img = want[0]
+        if not isinstance(want_img, np.ndarray):
+            continue
+        if want_img.shape[0] > target.shape[0] or want_img.shape[1] > target.shape[1]:
+            continue
+        roi = want[3] if len(want) > 3 else None
+        work_target, offset = _apply_roi(target_gray, want_img, roi)
+        pos, score, h, w = _locate_core(work_target, want_img, want[1], want[2],
+                                        first_only=True)
+        if pos and (best is None or score > best[0]):
+            best = (score, name, pos[0][0] + offset[0], pos[0][1] + offset[1], h, w)
+    if best is None:
+        return None
+    return best[1], [best[2], best[3]], best[4], best[5], best[0]
+
+
+def locate_ordered(target, wants):
+    """按wants列表顺序返回第一个命中的(name,[x,y],h,w)或None（优先级语义）。
+    全模板共享一次灰度转换——order模式逐个调用locate会对同一画面重复转灰度"""
+    if target is None or not isinstance(target, np.ndarray):
+        return None
+    target_gray = cv2.cvtColor(target, cv2.COLOR_RGB2GRAY)
+    for name, want in wants:
+        want_img = want[0]
+        if not isinstance(want_img, np.ndarray):
+            continue
+        if want_img.shape[0] > target.shape[0] or want_img.shape[1] > target.shape[1]:
+            continue
+        roi = want[3] if len(want) > 3 else None
+        work_target, offset = _apply_roi(target_gray, want_img, roi)
+        pos, _, h, w = _locate_core(work_target, want_img, want[1], want[2],
+                                    first_only=True)
+        if pos:
+            return name, [pos[0][0] + offset[0], pos[0][1] + offset[1]], h, w
+    return None
+
+
+def locate_scores(target, wants):
+    """诊断用：返回各模板在画面上的最高得分 {name: score}"""
+    if target is None or not isinstance(target, np.ndarray):
+        return {}
+    target_gray = cv2.cvtColor(target, cv2.COLOR_RGB2GRAY)
+    out = {}
+    for name, want in wants:
+        want_img = want[0]
+        if not isinstance(want_img, np.ndarray):
+            continue
+        if want_img.shape[0] > target.shape[0] or want_img.shape[1] > target.shape[1]:
+            continue
+        try:
+            roi = want[3] if len(want) > 3 else None
+            work_target, _ = _apply_roi(target_gray, want_img, roi)
+            _, score, _, _ = _locate_core(work_target, want_img, want[1], want[2],
+                                          first_only=True)
+            out[name] = round(float(score), 3)
+        except Exception:
+            out[name] = 0.0
+    return out
+
+
+# ============================================================
+# 模板加载与诊断
+# ============================================================
+
+def _load_template_cfg(game_name):
+    """读取可选模板配置 {game}/templates.json"""
+    cfg_path = os.path.join(get_base_path(), game_name, 'templates.json')
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
 def load_imgs(game_name):
+    """批量加载游戏模板：[img, 阈值, 名称, roi]。默认阈值0.95，名称为文件名。
+    可配置 {game}/templates.json: {"模板名": {"threshold": 0.93, "roi": [x,y,w,h]}}"""
     global _imgs_cache
     if game_name in _imgs_cache:
         return _imgs_cache[game_name]
+    cfg = _load_template_cfg(game_name)
     mubiao = {}
-    acc=0.95
     path = os.path.join(get_base_path(), game_name, 'png')
-    file_list = os.listdir(path)
-    for file in file_list:
+    if not os.path.isdir(path):
+        _imgs_cache[game_name] = mubiao
+        return mubiao
+    for file in os.listdir(path):
         if not file.lower().endswith(('.png', '.jpg', '.jpeg')):
             continue
         name = file.split('.')[0]
-        file_path = path + '/' + file
-        img = cv2.imread(file_path, cv2.IMREAD_COLOR)
+        img = cv2.imread(os.path.join(path, file), cv2.IMREAD_COLOR)
         if img is None:
             continue
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        mubiao[name] = [img, acc, name]
+        t = cfg.get(name, {}) if isinstance(cfg, dict) else {}
+        if isinstance(t, dict):
+            try:
+                threshold = float(t.get('threshold', 0.95))
+            except (TypeError, ValueError):
+                threshold = 0.95
+            roi = None
+            if isinstance(t.get('roi'), (list, tuple)) and len(t['roi']) == 4:
+                try:
+                    roi = tuple(int(v) for v in t['roi'])
+                except (TypeError, ValueError):
+                    roi = None
+        else:
+            threshold, roi = 0.95, None
+        mubiao[name] = [cv2.cvtColor(img, cv2.COLOR_BGR2RGB), threshold, name, roi]
     _imgs_cache[game_name] = mubiao
     return mubiao
 
-#蜂鸣报警器，参数n为鸣叫次数
+
+def save_diag(screen, game_name, thread_id, state):
+    """诊断：保存卡住画面到 logs/ 目录（打包后位于exe同目录），返回路径或None"""
+    if not isinstance(screen, np.ndarray):
+        return None
+    logs = os.path.join(get_data_path(), 'logs')
+    try:
+        os.makedirs(logs, exist_ok=True)
+        ts = time.strftime('%Y%m%d_%H%M%S')
+        path = os.path.join(logs, f'diag_{ts}_t{thread_id}_{game_name}_{state}.png')
+        cv2.imwrite(path, cv2.cvtColor(screen, cv2.COLOR_RGB2BGR))
+        return path
+    except OSError:
+        return None
+
+
+# ============================================================
+# 交互原语
+# ============================================================
+
 def alarm(n):
+    """蜂鸣报警器，参数n为鸣叫次数"""
     frequency = 1500
     duration = 500
-
-    if os.name=='nt':
+    if os.name == 'nt':
         import winsound
         winsound.Beep(frequency, duration)
     else:
-        #os.system('afplay /System/Library/Sounds/Sosumi.aiff')
         sys.stdout.write('\a')
         sys.stdout.flush()
 
-#裁剪图片以缩小匹配范围，screen为原图内容，upleft、downright是目标区域的左上角、右下角坐标
-def cut(screen,upleft,downright): 
 
-    a,b=upleft
-    c,d=downright
-    screen=screen[b:d,a:c]
+def cut(screen, upleft, downright):
+    """裁剪图片以缩小匹配范围"""
+    a, b = upleft
+    c, d = downright
+    return screen[b:d, a:c]
 
-    return screen
 
-#随机偏移坐标，防止游戏的外挂检测。p是原坐标，w、n是目标图像宽高，返回目标范围内的一个随机坐标
 def cheat(p, w, h):
-    a,b = p
-    w, h = int(w/6), int(h/6)
-    if h<0:
-        h=1
-    c,d = random.randint(-w, w),random.randint(-h, h)
-    e,f = a + c, b + d
-    y = [e, f]
-    return(y)
+    """拟人随机偏移：三角分布集中在目标点附近（真人反复瞄准同一区域），
+    小概率手滑产生较大偏移，替代统计特征明显的均匀分布。
+    p=目标坐标，w/h=目标图像宽高"""
+    a, b = p
+    w, h = int(w / 6), int(h / 6)
+    if w < 1:
+        w = 1
+    if h < 1:
+        h = 1
+    x = a + random.triangular(-w, w, 0)
+    y = b + random.triangular(-h, h, 0)
+    if random.random() < 0.04:
+        x += random.uniform(-w * 1.5, w * 1.5)
+        y += random.uniform(-h * 1.5, h * 1.5)
+    return [int(x), int(y)]
 
-# 点击屏幕，参数pos为目标坐标
-def touch(pos,thread_id):
+
+def human_delay(lo, hi):
+    """拟人等待：三角分布使多数操作贴近下限（真人手速），
+    少数拖到上限，并有小概率明显迟疑（分心/看手机），替代统计特征明显的均匀分布"""
+    t = random.triangular(lo, hi, lo + (hi - lo) * 0.25)
+    if random.random() < 0.03:
+        t += random.uniform(1.0, 3.0)
+    return t
+
+
+def touch(pos, thread_id):
+    """点击屏幕，参数pos为目标坐标"""
     x, y = pos
     if adb_enable[thread_id]:
-        comm=[adb_path,"-s",devices_tab[thread_id],"shell","input","tap",str(x),str(y)]
-        #textBrowser.append('Command: ',comm)
-        subprocess.run(comm,shell=False)
+        invis = _subprocess_kwargs()
+        if PRESS_DURATION:
+            # 优先用同起止点的 swipe 模拟真实按压时长（50~150ms）；
+            # 部分模拟器的 input 工具不支持带时长参数，执行失败时回退 tap
+            duration = random.randint(50, 150)
+            comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "swipe",
+                    str(x), str(y), str(x), str(y), str(duration)]
+            ok = False
+            try:
+                ok = subprocess.run(comm, shell=False, timeout=10, **invis).returncode == 0
+            except Exception:
+                ok = False
+            if not ok:
+                # swipe失败（含超时等异常）时回退 tap
+                comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "tap",
+                        str(x), str(y)]
+                try:
+                    subprocess.run(comm, shell=False, timeout=10, **invis)
+                except Exception:
+                    pass
+        else:
+            comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "tap",
+                    str(x), str(y)]
+            try:
+                subprocess.run(comm, shell=False, timeout=10, **invis)
+            except Exception:
+                pass
     else:
-        pyautogui.click(pos)
+        # 桌面模式：先以随机速度移动鼠标再点击，模拟真人操作轨迹
+        pyautogui.moveTo(x, y, duration=random.uniform(0.08, 0.25))
+        pyautogui.click()
 
 
-
-
-def swipe(pos,thread_id,dy):
+def swipe(pos, thread_id, dy):
+    """屏幕滑动，dy为滑动距离（向上滑动）"""
     x, y = pos
-    x1=x
-    if y>dy:
-        y1=y-dy
+    x1 = x
+    if y > dy:
+        y1 = y - dy
     else:
-        y1=1
-    
+        y1 = 1
     if adb_enable[thread_id]:
-        comm=[adb_path,"-s",devices_tab[thread_id],"shell","input","touchscreen","swipe",str(x),str(y),str(x1),str(y1)]
-        #print(comm)
-        #textBrowser.append('Command: ',comm)
-        subprocess.run(comm,shell=False)
+        invis = _subprocess_kwargs()
+        comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "touchscreen", "swipe",
+                str(x), str(y), str(x1), str(y1)]
+        try:
+            subprocess.run(comm, shell=False, timeout=10, **invis)
+        except Exception:
+            pass
     else:
-        # Move to the starting point and press the left mouse button
+        # 移动到起点并按下左键，拖动到终点后释放
         pyautogui.moveTo(pos)
         pyautogui.mouseDown(button='left')
-
-        # Drag the mouse to the ending point over 1 second
         pyautogui.dragTo(x, y1, duration=1)
-
-        # Release the left mouse button
         pyautogui.mouseUp(button='left')

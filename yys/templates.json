@@ -1,0 +1,164 @@
+{
+  "ld_kaiqi_entry": {
+    "threshold": 0.91,
+    "roi": [
+      950,
+      480,
+      180,
+      155
+    ]
+  },
+  "ld_queding": {
+    "threshold": 0.86,
+    "roi": [
+      950,
+      480,
+      180,
+      155
+    ]
+  },
+  "ld_kaiqi_start": {
+    "threshold": 0.82,
+    "roi": [
+      950,
+      480,
+      180,
+      160
+    ]
+  },
+  "ld_xuanze_faqi": {
+    "threshold": 0.88,
+    "roi": [
+      140,
+      515,
+      860,
+      75
+    ]
+  },
+  "ld_xuanze_skill": {
+    "threshold": 0.86,
+    "roi": [
+      100,
+      470,
+      960,
+      85
+    ]
+  },
+  "ld_map_cuilian": {
+    "threshold": 0.82,
+    "roi": [
+      80,
+      220,
+      960,
+      360
+    ]
+  },
+  "ld_map_shenmi": {
+    "threshold": 0.82,
+    "roi": [
+      80,
+      220,
+      960,
+      360
+    ]
+  },
+  "ld_map_aozhan": {
+    "threshold": 0.82,
+    "roi": [
+      80,
+      220,
+      960,
+      360
+    ]
+  },
+  "ld_map_hundun": {
+    "threshold": 0.82,
+    "roi": [
+      80,
+      220,
+      960,
+      360
+    ]
+  },
+  "ld_title_shenmi": {
+    "threshold": 0.86,
+    "roi": [
+      60,
+      10,
+      200,
+      65
+    ]
+  },
+  "ld_title_hundun": {
+    "threshold": 0.86,
+    "roi": [
+      60,
+      10,
+      200,
+      65
+    ]
+  },
+  "ld_putong": {
+    "threshold": 0.76,
+    "roi": [
+      200,
+      130,
+      860,
+      340
+    ]
+  },
+  "ld_jingying": {
+    "threshold": 0.78,
+    "roi": [
+      200,
+      130,
+      860,
+      340
+    ]
+  },
+  "ld_tiaozhan": {
+    "threshold": 0.84,
+    "roi": [
+      950,
+      480,
+      180,
+      155
+    ]
+  },
+  "ld_likai": {
+    "threshold": 0.78,
+    "roi": [
+      980,
+      520,
+      155,
+      120
+    ]
+  },
+  "ld_jiangli": {
+    "threshold": 0.86,
+    "roi": [
+      420,
+      90,
+      300,
+      100
+    ]
+  },
+  "ld_end_jiangli": {
+    "threshold": 0.86,
+    "roi": [
+      420,
+      90,
+      300,
+      95
+    ]
+  },
+  "ld_end_ji": {
+    "threshold": 0.82,
+    "roi": [
+      40,
+      60,
+      240,
+      220
+    ]
+  }
+}

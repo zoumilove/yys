@@ -9,3 +9,7 @@ setup.py
 test.py
 build*
 .claude/
+logs/
+tmp_tpl/
+yys/png_unused/
+yys/ldpng/

@@ -39,11 +39,18 @@ def check_adb_devices(adb_path):
         print(f"✗ ADB命令执行失败: {e}")
         return []
 
-# 自动扫描MuMu端口并连接（起始端口不固定，+32，扫描42个）
+# 自动扫描MuMu端口并连接（起始端口不固定，+32，扫描42个，另加老版7555）
 def scan_mumu_ports(adb_path):
-    print("\n=== 扫描MuMu端口（16384起，+32，共42个）===")
+    print("\n=== 扫描MuMu端口（16384起，+32，共42个，含7555）===")
+    # 先启动adb server，避免首次connect因server冷启动而超时
+    try:
+        subprocess.run([adb_path, "start-server"], capture_output=True, timeout=15)
+        print("✓ adb server 已就绪")
+    except Exception as e:
+        print(f"✗ adb server 启动失败: {e}")
+        return []
     found = []
-    for port in range(16384, 16384+32*42, 32):
+    for port in list(range(16384, 16384+32*42, 32)) + [7555]:
         ip = f"127.0.0.1:{port}"
         try:
             result = subprocess.run(
