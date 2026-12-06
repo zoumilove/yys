@@ -53,6 +53,8 @@ class TaskFSM:
         # 模板名 → 超时秒：点击生效后轮询直到该按钮在原位置消失再进入短缓冲
         # （用“消失即继续”替代长固定等待：更快，且根本上杜绝对淡出残影的连点）
         self.wait_gone = {}
+        # 模板名元组：_wait_gone 中原按钮未消失时，若命中任意高优先级弹窗（如暗色遮罩下的确认/唤息/体力弹窗）即立即结束等待
+        self.wait_gone_interrupts = ()
         # 模板名 → 秒：上次点击后未确认消失时，该时间内禁止再次点击同一按钮（防离开→唤息误触）
         self.reclick_cd = {}
         self._unconfirmed = {}    # 模板名 → 未确认消失的点击时间戳
@@ -198,6 +200,15 @@ class TaskFSM:
                     self._gone_frame = screen
                     self._gone_from = name
                     return True
+                # 暗色弹窗遮罩下 TM_CCOEFF_NORMED 具有亮度不变性，底层按钮仍可能命中：
+                # 仅在未消失时检查高优先级中断弹窗，命中立即退出避免白等满 wait_gone
+                if self.wait_gone_interrupts:
+                    intr = [(k, w) for k in self.wait_gone_interrupts
+                            if k != name and (w := self._want_for(k, screen)) is not None]
+                    if intr and action.locate_ordered(screen, intr, multiscale=False):
+                        self._gone_frame = None
+                        self._gone_from = None
+                        return True
             screen = None
             if time.time() >= deadline:
                 return False
@@ -261,13 +272,19 @@ class TaskFSM:
                 if allowed:
                     cand_hit = self._match(cand, st['targets'], st['match_mode'])
                     if (cand_hit is not None and cand_hit[0] != from_name
+                            and cand_hit[0] not in self.reclick_cd
                             and (allowed == '*' or cand_hit[0] in allowed)):
                         screen = cand
                         if st['on_frame'] is not None:
                             new_state = st['on_frame'](self, screen)
                             if new_state and new_state in self.states:
-                                self.state = new_state
-                                st = self.states[new_state]
+                                if new_state != self.state:
+                                    self.state = new_state
+                                    no_match_since = time.time()
+                                    no_match_n = 0
+                                    diag_done = False
+                                    self.slow_poll = False
+                                st = self.states[self.state]
                                 cand_hit = self._match(screen, st['targets'], st['match_mode'])
                         best = cand_hit
                         reused = best is not None
@@ -282,8 +299,13 @@ class TaskFSM:
                 if st['on_frame'] is not None:
                     new_state = st['on_frame'](self, screen)
                     if new_state and new_state in self.states:
-                        self.state = new_state
-                        st = self.states[new_state]
+                        if new_state != self.state:
+                            self.state = new_state
+                            no_match_since = time.time()
+                            no_match_n = 0
+                            diag_done = False
+                            self.slow_poll = False
+                        st = self.states[self.state]
                 best = self._match(screen, st['targets'], st['match_mode'])
             if best is not None:
                 name, pts, h, w, score = best
@@ -402,18 +424,20 @@ class Worker(QObject):
         'ld_title_shenmi': '神秘之屿返回',
         'ld_putong': '普通怪', 'ld_jingying': '精英怪',
         'ld_tiaozhan': '挑战', 'ld_chongxin_tz': '重新挑战',
-        'ld_huanxi_popup': '唤息弹窗取消', 'ld_popup_queren': '弹窗确认',
+        'ld_huanxi_popup': '唤息弹窗取消', 'ld_buy_popup': '购买弹窗取消',
+        'ld_retreat_popup': '退战弹窗', 'ld_popup_queren': '弹窗确认',
         'ld_likai': '离开',
-        'ld_jiangli': '获得奖励关闭', 'ld_end_jiangli': '结算奖励',
-        'ld_end_ji': '结算退出',
+        'ld_jiangli': '获得奖励关闭', 'ld_end_shiyong': '万相赐福使用',
+        'ld_end_jiangli': '结算奖励',
+        'ld_end_ji': '结算退出', 'ld_end_stat': '结算退出',
     }
 
     # ============ 六道之门（净佛刹）配置 ============
     # 优先级：系统/弹窗(唤息取消优先于通用确认) > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>宁息>鏖战>混沌) > 开局三步
     LIUDAO_TARGETS = [
-        'notili', 'jujue', 'ld_huanxi_popup', 'ld_chongxin_tz',
-        'ld_popup_queren',
-        'ld_end_jiangli', 'ld_end_ji',
+        'notili', 'jujue', 'ld_huanxi_popup', 'ld_buy_popup', 'ld_retreat_popup',
+        'ld_chongxin_tz', 'ld_popup_queren',
+        'ld_end_shiyong', 'ld_end_jiangli', 'ld_end_ji', 'ld_end_stat',
         'ld_jiangli',
         'ld_xuanze_faqi', 'ld_xuanze_skill',
         'ld_likai', 'ld_tiaozhan', 'ld_jingying', 'ld_putong', 'ld_title_shenmi',
@@ -421,6 +445,9 @@ class Worker(QObject):
         'ld_kaiqi_start', 'ld_queding', 'ld_kaiqi_entry',
         'zhunbei',
     ]
+    # 非关底 Boss 翻车退战参数（顶部血条持续掉血宽限秒数 / 同一怪连续自动退战上限）
+    LIUDAO_HP_DROP_RETREAT_SEC = 6.5
+    LIUDAO_MAX_RETREAT_RETRIES = 3
 
     # ============ 御魂/御灵/活动爬塔 配置 ============
     YUHUN_COMMON_IMG = ['jujue', 'querenyuhun', 'zhidao', 'ying', 'jiangli', 'jiangli2',
@@ -646,6 +673,26 @@ class Worker(QObject):
 
     # ------------------------------------------------------------
     # 六道之门（净佛刹）自动刷本
+    @staticmethod
+    def _boss_hp_dropped(screen):
+        """检测战斗顶部主怪血条右端 [724..750, 5..15] 是否掉血（跨皮肤通用，<0.1ms）。
+        返回 True=明确掉血（右端呈中性暗槽，抗暗色弹窗误判），False=满血红条，None=非标准分辨率或被闪光特效遮挡"""
+        if not isinstance(screen, np.ndarray) or screen.shape[:2] != (640, 1136):
+            return None
+        tail = screen[5:15, 724:750]
+        r = tail[:, :, 0].astype(np.int16)
+        g = tail[:, :, 1].astype(np.int16)
+        b = tail[:, :, 2].astype(np.int16)
+        red_ratio = float(np.mean((r > 110) & ((r - g) > 45) & ((r - b) > 45)))
+        if red_ratio >= 0.70:
+            return False
+        dark_ratio = float(np.mean(
+            (r < 75) & (g < 65) & (b < 65) & ((r - g) <= 25) & ((r - b) <= 25)
+        ))
+        if red_ratio < 0.25 and dark_ratio >= 0.70:
+            return True
+        return None
+
     def liudaofunc(self):
         fsm = self._new_fsm()
         # 提速节拍：点击生效后先等待按钮在原位消失（wait_gone），再加紧凑缓冲（click_delay）。
@@ -658,7 +705,7 @@ class Worker(QObject):
             'ld_xuanze_skill': (0.05, 0.12),
             'ld_map_cuilian': (0.08, 0.15),
             'ld_map_shenmi': (0.08, 0.15),
-            'ld_map_ningxi': (0.08, 0.15),
+            'ld_map_ningxi': (0.15, 0.25),
             'ld_map_aozhan': (0.08, 0.15),
             'ld_map_hundun': (0.08, 0.15),
             'ld_title_shenmi': (0.08, 0.15),
@@ -669,27 +716,39 @@ class Worker(QObject):
             'ld_chongxin_tz': (0.15, 0.25),
             'ld_likai': (0.20, 0.32),
             'ld_huanxi_popup': (0.10, 0.18),
+            'ld_buy_popup': (0.10, 0.18),
+            'ld_retreat_popup': (0.12, 0.22),
             'ld_popup_queren': (0.08, 0.15),
             'ld_jiangli': (0.05, 0.12),
-            'ld_end_jiangli': (0.05, 0.12),
+            'ld_end_shiyong': (0.35, 0.55),
+            'ld_end_jiangli': (0.12, 0.20),
             'ld_end_ji': (0.10, 0.18),
+            'ld_end_stat': (0.10, 0.18),
             'zhunbei': (0.15, 0.25),
         }
         # 点击后等待按钮在原位消失的超时（秒）：配合融合验证，避免未生效时无谓空等 3 秒
         fsm.wait_gone = {
             'ld_kaiqi_entry': 1.5, 'ld_queding': 1.5, 'ld_kaiqi_start': 1.8,
             'ld_xuanze_faqi': 1.2, 'ld_xuanze_skill': 1.2,
-            'ld_map_cuilian': 1.5, 'ld_map_shenmi': 1.5, 'ld_map_ningxi': 1.5,
-            'ld_map_aozhan': 1.5, 'ld_map_hundun': 1.5,
+            'ld_map_cuilian': 2.0, 'ld_map_shenmi': 2.0, 'ld_map_ningxi': 2.0,
+            'ld_map_aozhan': 2.0, 'ld_map_hundun': 2.0,
             'ld_title_shenmi': 1.5, 'ld_putong': 1.2, 'ld_jingying': 1.2,
             'ld_tiaozhan': 1.8, 'ld_chongxin_tz': 1.8, 'ld_likai': 1.8,
-            'ld_huanxi_popup': 1.2, 'ld_popup_queren': 1.2,
-            'ld_jiangli': 1.2, 'ld_end_jiangli': 1.2, 'ld_end_ji': 1.5,
+            'ld_huanxi_popup': 1.2, 'ld_buy_popup': 1.2, 'ld_retreat_popup': 1.5, 'ld_popup_queren': 1.2,
+            'ld_jiangli': 1.2, 'ld_end_shiyong': 1.5, 'ld_end_jiangli': 1.2, 'ld_end_ji': 1.5, 'ld_end_stat': 1.5,
         }
-        # 未确认消失时禁止重戳的冷却：仅针对位置重叠风险按钮（离开/唤息、开局右下三步）
+        # 暗色遮罩弹窗中断：点击离开/开启弹出确认窗、购买/退战/赐福弹窗或体力弹窗时立刻结束 _wait_gone，避免白等
+        fsm.wait_gone_interrupts = (
+            'ld_huanxi_popup', 'ld_buy_popup', 'ld_retreat_popup',
+            'ld_end_shiyong', 'ld_popup_queren', 'notili', 'jujue',
+        )
+        # 未确认消失时禁止重戳的冷却：覆盖位置重叠风险按钮（离开/唤息、开局右下三步）、万相赐福与选岛飞入动画（防补点砸中宁息商品卡）
         fsm.reclick_cd = {
             'ld_likai': 2.0, 'ld_kaiqi_entry': 1.2,
             'ld_queding': 1.2, 'ld_kaiqi_start': 1.5,
+            'ld_end_shiyong': 1.5,
+            'ld_map_cuilian': 2.0, 'ld_map_shenmi': 2.0, 'ld_map_ningxi': 2.0,
+            'ld_map_aozhan': 2.0, 'ld_map_hundun': 2.0,
         }
         # 六道专属 ROI 覆盖（仅 1136x640 原生画面生效，不影响御魂/探索等其他模式）
         fsm.roi_overrides = {
@@ -698,16 +757,17 @@ class Worker(QObject):
             'jujue': (500, 200, 500, 360),
         }
         fsm.native_no_multiscale = True
-        # 消失帧安全复用白名单：仅对绝无位置重叠风险的瞬切过渡复用 _wait_gone 最终帧（省 1 次截屏）
+        # 消失帧安全复用白名单：严格限定安全下一目标，绝不包含弹窗关闭/结算卷轴或 ld_likai 等重叠敏感按钮
+        _map_targets = {
+            'ld_map_cuilian', 'ld_map_shenmi', 'ld_map_ningxi',
+            'ld_map_aozhan', 'ld_map_hundun',
+        }
         fsm.reuse_gone_map = {
             'ld_putong': {'ld_tiaozhan'},
             'ld_jingying': {'ld_tiaozhan'},
-            'ld_end_jiangli': {'ld_end_ji'},
             'ld_xuanze_faqi': {'ld_xuanze_skill'},
-            'ld_jiangli': '*',
-            'ld_xuanze_skill': '*',
-            'ld_huanxi_popup': '*',
-            'ld_popup_queren': '*',
+            'ld_xuanze_skill': _map_targets | {'ld_jiangli'},
+            'ld_jiangli': _map_targets | {'ld_xuanze_skill'},
         }
         # 六道节奏紧凑：点击后分心长停顿降为 1% 且更短，无匹配轮询不额外分心（消除战斗结束检测卡顿）
         fsm.distract_p = 0.01
@@ -716,9 +776,16 @@ class Worker(QObject):
         fsm._screen = None
         # 混沌精英与鏖战小怪开局标记状态：命中怪物 → 点挑战进战 → 检测到战斗图标后点击最中间小怪标红标（关底Boss不标）
         fsm.pending_mark = ''
+        fsm.pending_mark_ts = 0.0
         fsm.in_mark_battle = ''
         fsm.need_mark_mid = False
-        MID_MOB_POS = (548, 235)  # 敌方前排最中间小怪胸口（避开后排主怪与我方中位）
+        MID_MOB_POS = (548, 235)      # 敌方前排最中间小怪胸口（避开后排主怪与我方中位）
+        SAFE_BLANK_POS = (568, 618)   # 底部安全空白恢复位（避开 04_选择 2 号禁选位 y<=566 与右下离开/唤息）
+        BATTLE_RET_POS = (33, 29)     # 战斗界面左上角返回箭头中心
+        RETREAT_COOLDOWN_SEC = 2.5    # 点完左上角返回后的防连点冷却
+        fsm.hp_drop_since = None      # 顶部主怪血条连续掉血起始时间戳
+        fsm.retreat_retries = 0       # 同一怪连续自动退战次数（胜利后清零，防死循环）
+        fsm.retreat_sent_ts = 0.0     # 上次点击左上角返回的时间戳
         # 单轮耗时统计
         fsm.round_start_ts = None
         fsm.round_done = 0
@@ -794,7 +861,7 @@ class Worker(QObject):
                     f.last_fail = name
                     if f.stuck_fails >= 5:
                         f.worker.message_output(f'警告：连续{f.stuck_fails}次点击{name}无效，点击空白尝试恢复')
-                        action.touch(action.cheat((560, 560), 60, 20), f.worker.thread_id)
+                        action.touch(action.cheat(SAFE_BLANK_POS, 80, 14), f.worker.thread_id)
                         f.stuck_fails = 0
                         f.last_fail = None
                         if f.worker.sleep_fast(1.2):
@@ -814,7 +881,8 @@ class Worker(QObject):
             ms = f._use_multiscale(screen)
             for k in ('ld_battle_ret', 'ld_battle_auto'):
                 t = f._want_for(k, screen)
-                if t is not None and action.locate(screen, t, 0, multiscale=ms):
+                # ld_battle_ret 仅 75x65 ROI（非战斗图 <=0.38 不触发多尺度），保留多尺度以兼容孔雀等缩放皮肤（0.85x→0.94）
+                if t is not None and action.locate(screen, t, 0, multiscale=(True if k == 'ld_battle_ret' else ms)):
                     return True
             return False
 
@@ -824,19 +892,52 @@ class Worker(QObject):
             # 战斗快路径：命中跨皮肤左上角返回箭头（或兜底自动图标）时切入轻量 battle 状态，
             # 跳过 20+ 个非战斗模板扫描；战斗结束当帧切回 main 无缝接管结算/选技能
             if _is_in_battle(f, screen):
+                # 战斗中若有弹窗/未锁准备，先交由 battle 状态点击处理，不标怪也不重复点退战
+                for guard_k in ('jujue', 'zhunbei', 'ld_retreat_popup', 'ld_chongxin_tz', 'ld_popup_queren'):
+                    gt = f._want_for(guard_k, screen)
+                    if gt is not None and action.locate(screen, gt, 0, multiscale=ms):
+                        f.hp_drop_since = None
+                        return 'battle'
                 if f.need_mark_mid:
-                    # 防悬赏封印(jujue)吞点、避开未锁阵容(zhunbei)阶段
-                    for guard_k in ('jujue', 'zhunbei'):
-                        gt = f._want_for(guard_k, screen)
-                        if gt is not None and action.locate(screen, gt, 0, multiscale=ms):
-                            return 'battle'
                     if f.worker.sleep_fast(0.65):
                         f.stop()
                     xy = action.cheat(MID_MOB_POS, 20, 14)
                     action.touch(xy, f.worker.thread_id)
                     f.need_mark_mid = False
+                    f.hp_drop_since = None
                     f.worker.message_output(f'{f.in_mark_battle or "战斗"}：标记最中间小怪 {xy}')
+                    return 'battle'
+                # 非关底 Boss（in_mark_battle 非空）翻车检测：我方阵亡秒退 或 主怪血量持续减少超时退战重打
+                if f.in_mark_battle and f.retreat_retries < self.LIUDAO_MAX_RETREAT_RETRIES:
+                    now = time.time()
+                    if now - f.retreat_sent_ts >= RETREAT_COOLDOWN_SEC:
+                        reason = None
+                        dead_tpl = f._want_for('ld_ally_dead', screen)
+                        if dead_tpl is not None and action.locate(screen, dead_tpl, 0, multiscale=ms):
+                            reason = '检测到我方式神阵亡'
+                        else:
+                            hp_drop = self._boss_hp_dropped(screen)
+                            if hp_drop is True:
+                                if f.hp_drop_since is None:
+                                    f.hp_drop_since = now
+                                elif now - f.hp_drop_since >= self.LIUDAO_HP_DROP_RETREAT_SEC:
+                                    reason = f'怪物血量持续减少 {now - f.hp_drop_since:.1f}秒 未清场'
+                            elif hp_drop is False:
+                                f.hp_drop_since = None
+                        if reason:
+                            ret_xy = action.cheat(BATTLE_RET_POS, 14, 14)
+                            action.touch(ret_xy, f.worker.thread_id)
+                            f.retreat_retries += 1
+                            f.retreat_sent_ts = now
+                            f.hp_drop_since = None
+                            f.worker.message_output(
+                                f'{f.in_mark_battle}：{reason}，点击左上角返回重打 {ret_xy}'
+                                f'（第{f.retreat_retries}/{self.LIUDAO_MAX_RETREAT_RETRIES}次）')
+                            if f.retreat_retries >= self.LIUDAO_MAX_RETREAT_RETRIES:
+                                f.worker.message_output(
+                                    f'{f.in_mark_battle}：已达连续退战上限，下次重进后改为正常打完')
                 return 'battle'
+            f.hp_drop_since = None
             if f.state == 'battle':
                 return 'main'
             return None
@@ -845,12 +946,20 @@ class Worker(QObject):
             ms = f._use_multiscale(f._screen)
             if f.slow_poll:
                 f.worker.message_output('战斗结束，恢复检测')
-            # 非战斗/非选怪过渡界面出现时，重置开局标中间小怪上下文（避免串到关底Boss）
+            # 非战斗/非选怪过渡界面出现时，重置开局标中间小怪与连续退战上下文（避免串到关底Boss）
             if name not in ('ld_jingying', 'ld_putong', 'ld_tiaozhan', 'ld_chongxin_tz',
-                            'zhunbei', 'jujue', 'queding', 'queren', 'ld_popup_queren'):
+                            'ld_retreat_popup', 'zhunbei', 'jujue', 'queding', 'queren', 'ld_popup_queren'):
                 f.pending_mark = ''
+                f.pending_mark_ts = 0.0
                 f.in_mark_battle = ''
                 f.need_mark_mid = False
+                f.hp_drop_since = None
+                f.retreat_retries = 0
+                f.retreat_sent_ts = 0.0
+            # 战斗内确认退战弹窗：刷新退战冷却，避免确认后淡出瞬间重复点击左上角返回
+            if name == 'ld_popup_queren' and f.state == 'battle':
+                f.hp_drop_since = None
+                f.retreat_sent_ts = time.time()
             # 1. 体力不足双帧复核
             if name == 'notili':
                 screen2 = action.screenshot(f.worker.thread_id)
@@ -870,15 +979,41 @@ class Worker(QObject):
                              gone=(name, pts, w, h))
                 return True
 
+            # 1.6 宁息之屿误触购买道具弹窗（“是否购买...”）：点击左侧红色“取消”按钮关闭，随后由下帧点右下角“离开”
+            if name == 'ld_buy_popup':
+                f.worker.message_output('检测到购买道具弹窗：点击取消关闭')
+                txt_roi = (max(0, pts[0] - w // 2 - 15), max(0, pts[1] - h // 2 - 15), w + 30, h + 30)
+                custom_click(f, name, (467, 389), w=90, h=28, roi=txt_roi,
+                             gone=(name, pts, w, h))
+                return True
+
+            # 1.7 战斗中“确认退出战斗吗?”弹窗：
+            # 仍在战斗中（底层有战斗返回图标）→ 点右侧黄色“确定”(669,389)退回岛屿重打；
+            # 战斗已结算（底层已切到选技能/奖励）→ 点左侧红色“取消”(467,389)保留奖励继续
+            if name == 'ld_retreat_popup':
+                txt_roi = (max(0, pts[0] - w // 2 - 15), max(0, pts[1] - h // 2 - 15), w + 30, h + 30)
+                if _is_in_battle(f, f._screen):
+                    f.worker.message_output('检测到退战确认弹窗（仍在战斗中）：点击确定退回重打')
+                    f.hp_drop_since = None
+                    f.retreat_sent_ts = time.time()
+                    custom_click(f, name, (669, 389), w=90, h=28, roi=txt_roi,
+                                 gone=(name, pts, w, h))
+                else:
+                    f.worker.message_output('检测到退战确认弹窗（战斗已结算）：点击取消保留奖励')
+                    custom_click(f, name, (467, 389), w=90, h=28, roi=txt_roi,
+                                 gone=(name, pts, w, h))
+                return True
+
             # 2. 净佛刹入口：先结清上一轮耗时；达到次数上限时直接停留在入口页，不再开新局
             if name == 'ld_kaiqi_entry':
                 _finish_round(f)
                 if f.count >= f.worker.cishu_max:
                     f.stop('六道之门次数已达上限')
 
-            # 3. 编队开启（扣60体力）：正式计次并开始本轮计时
+            # 3. 编队开启（扣60体力）：正式计次并开始本轮计时（防 jujue 打断后重回开启页重复计次）
             if name == 'ld_kaiqi_start':
-                if f.prev_match != 'ld_kaiqi_start' or f.match_gap > 10.0:
+                if ((f.round_start_ts is None or time.time() - f.round_start_ts > 20.0)
+                        and (f.prev_match != 'ld_kaiqi_start' or f.match_gap > 10.0)):
                     _finish_round(f)
                     f.count += 1
                     f.round_start_ts = time.time()
@@ -943,6 +1078,7 @@ class Worker(QObject):
                                 if custom_click(f, 'ld_jingying', body, w=36, h=42, roi=tag_roi,
                                                 gone=('ld_jingying', pick, 36, 38)):
                                     f.pending_mark = '混沌精英战'
+                                    f.pending_mark_ts = time.time()
                                 return True
                         pts2 = action.locate(screen2, f.worker.imgs['ld_putong'], 0, multiscale=ms2)
                         if not pts2:
@@ -951,12 +1087,14 @@ class Worker(QObject):
                 pick = max(all_pts, key=lambda p: p[0])
                 body, tag_roi = _monster_click_and_roi(pick)
                 f.pending_mark = ''
+                f.pending_mark_ts = 0.0
                 f.in_mark_battle = ''
                 f.need_mark_mid = False
                 f.worker.message_output(f'点击最右侧普通怪：标签{pick} → 本体{body}（共{len(all_pts)}只，候选{all_pts}）')
                 if custom_click(f, name, body, w=36, h=42, roi=tag_roi,
                                 gone=(name, pick, 36, 38)):
                     f.pending_mark = '鏖战小怪'
+                    f.pending_mark_ts = time.time()
                 return True
 
             if name == 'ld_jingying':
@@ -981,10 +1119,14 @@ class Worker(QObject):
                 if custom_click(f, name, body, w=36, h=42, roi=tag_roi,
                                 gone=(name, pts, 36, 38)):
                     f.pending_mark = '混沌精英战'
+                    f.pending_mark_ts = time.time()
                 return True
 
             # 6.5 混沌精英 / 鏖战小怪进入战斗（挑战 / 失败重新挑战）：缩短进战等待并开启开局标中间小怪（关底Boss不触发）
             if name == 'ld_tiaozhan':
+                if f.pending_mark and time.time() - f.pending_mark_ts > 15.0:
+                    f.pending_mark = ''
+                    f.pending_mark_ts = 0.0
                 mark_tag = f.pending_mark
                 if not mark_tag:
                     # 兜底识别：若从挑战页直接启动或因过渡帧跳过了选怪点击，按挑战页名牌区分小怪/精英与关底Boss
@@ -1000,8 +1142,11 @@ class Worker(QObject):
                     if custom_click(f, 'ld_tiaozhan_mark', pts, w=w, h=max(10, h - 10), roi=btn_roi,
                                     gone=('ld_tiaozhan', pts, w, h)):
                         f.pending_mark = ''
+                        f.pending_mark_ts = 0.0
                         f.in_mark_battle = mark_tag
                         f.need_mark_mid = True
+                        f.hp_drop_since = None
+                        f.retreat_sent_ts = 0.0
                     return True
 
             if name == 'ld_chongxin_tz' and f.in_mark_battle:
@@ -1010,6 +1155,8 @@ class Worker(QObject):
                 if custom_click(f, 'ld_tiaozhan_mark', pts, w=w, h=max(10, h - 10), roi=btn_roi,
                                 gone=('ld_chongxin_tz', pts, w, h)):
                     f.need_mark_mid = True
+                    f.hp_drop_since = None
+                    f.retreat_sent_ts = 0.0
                 return True
 
             # 7. 神秘之屿（无右下角离开按钮，如背包仿造）：点左上角返回箭头，监控静态标题变化
@@ -1033,9 +1180,10 @@ class Worker(QObject):
                              gone=(name, pts, w, h))
                 return True
 
-            if name == 'ld_end_ji':
+            if name in ('ld_end_ji', 'ld_end_stat'):
                 f.worker.message_output('关底结算底页：点击左侧退出结算')
-                custom_click(f, name, (155, 160), w=50, h=50, roi=(75, 80, 165, 150),
+                end_roi = (75, 80, 165, 150) if name == 'ld_end_ji' else (70, 305, 210, 70)
+                custom_click(f, name, (155, 160), w=50, h=50, roi=end_roi,
                              gone=(name, pts, w, h))
                 return True
 
@@ -1050,7 +1198,7 @@ class Worker(QObject):
         def on_stuck(f):
             f.worker.message_output(
                 f'警告：连续{f.stuck_fails}次点击{f.last_fail}无效，点击空白尝试恢复')
-            action.touch(action.cheat((560, 560), 60, 20), f.worker.thread_id)
+            action.touch(action.cheat(SAFE_BLANK_POS, 80, 14), f.worker.thread_id)
             f.stuck_fails = 0
             f.last_fail = None
             if f.worker.sleep_fast(1.2):
@@ -1064,8 +1212,8 @@ class Worker(QObject):
                       verify_poll=0.10, verify_first_poll=0.02,
                       verify_timeout=1.5, verify_retries=0, verify_threshold=0.03,
                       stuck_limit=5, on_stuck=on_stuck, diag_timeout=120)
-        # 战斗快路径状态：仅扫描战斗中可能出现的少量模板（~4ms），保持轻快轮询以秒级感知战斗结束
-        fsm.add_state('battle', targets=['jujue', 'zhunbei', 'ld_popup_queren'],
+        # 战斗快路径状态：仅扫描战斗中可能出现的少量模板（~5ms），保持轻快轮询以秒级感知战斗结束与退战弹窗
+        fsm.add_state('battle', targets=['jujue', 'zhunbei', 'ld_retreat_popup', 'ld_chongxin_tz', 'ld_popup_queren'],
                       on_match=on_match, on_frame=on_frame, match_mode='order',
                       delay=(0.12, 0.22), no_match_sleep=(0.16, 0.24),
                       verify_poll=0.10, verify_first_poll=0.02,

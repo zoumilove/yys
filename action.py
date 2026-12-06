@@ -382,6 +382,7 @@ def _adb_sock_exchange(serial, service, timeout=5.0):
     s = None
     try:
         s = socket.create_connection(('127.0.0.1', _adb_server_port()), timeout=timeout)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         s.settimeout(timeout)
         for req in (f'host:transport:{serial}', service):
             payload = req.encode('utf-8')
@@ -427,12 +428,14 @@ def _adb_sock_screenshot(serial):
 
 def _adb_sock_shell_rc(serial, cmd, timeout=10.0):
     """通过 ADB Server 直连执行 shell 命令并校验退出码。
-    返回 True=命令成功(rc==0)，False=命令失败(rc!=0)，None=Socket 通信失败需回退 subprocess"""
+    返回 True=命令成功(rc==0)，False=命令明确失败(rc!=0)，None=Socket 通信/截断异常需回退 subprocess"""
     out = _adb_sock_exchange(serial, f'shell:{cmd};echo __RC:$?', timeout=timeout)
     if out is None:
         return None
-    lines = out.replace(b'\r', b'').strip().splitlines()
-    return bool(lines and lines[-1].strip() == b'__RC:0')
+    lines = [ln.strip() for ln in out.replace(b'\r', b'').splitlines() if ln.strip()]
+    if not lines or not lines[-1].startswith(b'__RC:'):
+        return None
+    return lines[-1] == b'__RC:0'
 
 
 def _adb_raw_screenshot(serial, invis):
@@ -622,6 +625,8 @@ def _locate_core(target, want_img, treshold, c_name, first_only=False, multiscal
         want_gray = cached[1]
     else:
         want_gray = cv2.cvtColor(want_img, cv2.COLOR_RGB2GRAY)
+        if len(_gray_tpl_cache) >= 512:
+            _gray_tpl_cache.clear()
         _gray_tpl_cache[id(want_img)] = (want_img, want_gray)
     # 优先使用缓存的缩放比例（按模板名+屏幕尺寸缓存，避免桌面/ADB不同分辨率互相污染）
     cache_key = (c_name, target.shape)

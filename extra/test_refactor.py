@@ -636,11 +636,18 @@ def main():
                 assert action.locate(f24, ld_imgs['ld_battle_ret'], 0), '孔雀主题战斗界面未命中跨皮肤模板 ld_battle_ret'
                 assert not action.locate_ordered(f24, ld_wants), '孔雀主题战斗中不应误触发非战斗目标'
                 q_frames['24_battle_peacock'] = f24
-                peacock_marks = _run_mark_seq([
-                    '10_鏖战之屿.png', '11_挑战.png', '24_battle_peacock', '24_battle_peacock', '12_点击最后一个选择.png',
-                ])
+                # 模拟真实 ADB 1136x640（native_no_multiscale 生效）下孔雀主题跨皮肤返回图标（0.85x）仍须命中
+                saved_adb_q2 = list(action.adb_enable)
+                action.adb_enable = [True]
+                action._scale_cache.pop(('ld_battle_ret', (65, 75)), None)
+                try:
+                    peacock_marks = _run_mark_seq([
+                        '10_鏖战之屿.png', '11_挑战.png', '24_battle_peacock', '24_battle_peacock', '12_点击最后一个选择.png',
+                    ])
+                finally:
+                    action.adb_enable = saved_adb_q2
                 assert len(peacock_marks) == 1 and 525 <= peacock_marks[0][0] <= 570, (
-                    f'孔雀主题鏖战未正确标中间小怪: {peacock_marks}')
+                    f'孔雀主题(ADB原生模式)鏖战未正确标中间小怪: {peacock_marks}')
             # 直接从 11_挑战.png 切入（过渡帧跳过选怪点击时的兜底识别）
             az_direct = _run_mark_seq(['11_挑战.png', '22_battle', '22_battle', '12_点击最后一个选择.png'])
             assert len(az_direct) == 1, f'挑战页直接切入鏖战未兜底标中间小怪: {az_direct}'
@@ -1000,6 +1007,548 @@ def main():
         assert action.locate(f11_small, tz_no_roi, 0, multiscale=False) == []
         assert action.locate(f11_small, tz_no_roi, 0, multiscale=True) != []
         ok('ld_jingying 过渡态防护 / _unconfirmed 跨按钮清理 / multiscale 开关校验')
+
+        # 测试Y：ADB Socket 空/截断响应返回 None 防连点 + 暗色确认弹窗下 _wait_gone 立刻中断不卡等
+        srv_y = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        srv_y.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+        srv_y.bind(('127.0.0.1', 0))
+        srv_y.listen(4)
+        port_y = srv_y.getsockname()[1]
+
+        def _mock_trunc_srv():
+            for reply in (b'', b'partial output without rc\n'):
+                try:
+                    conn, _ = srv_y.accept()
+                except OSError:
+                    break
+                with conn:
+                    for _ in range(2):
+                        ln = int(conn.recv(4).decode('ascii'), 16)
+                        conn.recv(ln)
+                        conn.sendall(b'OKAY')
+                    if reply:
+                        conn.sendall(reply)
+
+        threading.Thread(target=_mock_trunc_srv, daemon=True).start()
+        old_port_y = os.environ.get('ANDROID_ADB_SERVER_PORT')
+        os.environ['ANDROID_ADB_SERVER_PORT'] = str(port_y)
+        try:
+            assert action._adb_sock_shell_rc('mock-trunc', 'input swipe 1 1 1 1 50') is None, '空响应不应误判为 False'
+            assert action._adb_sock_shell_rc('mock-trunc', 'input swipe 1 1 1 1 50') is None, '无 __RC 截断响应不应误判为 False'
+        finally:
+            srv_y.close()
+            if old_port_y is None:
+                os.environ.pop('ANDROID_ADB_SERVER_PORT', None)
+            else:
+                os.environ['ANDROID_ADB_SERVER_PORT'] = old_port_y
+
+        # Y2: 40% 暗色遮罩下的 ld_likai 相关性仍为 1.0，叠加 ld_popup_queren 后 _wait_gone 应首帧立即退出
+        f15_dim_pop = (ld_frames['15_淬炼之屿点击右下角离开.png'].astype(np.float32) * 0.4).astype(np.uint8)
+        pq_img = ld_imgs['ld_popup_queren'][0]
+        f15_dim_pop[368:368 + pq_img.shape[0], 596:596 + pq_img.shape[1]] = pq_img
+        fsm_y = TaskFSM(MockWorker(ld_imgs))
+        fsm_y.wait_gone_interrupts = ('ld_huanxi_popup', 'ld_popup_queren', 'notili', 'jujue')
+        t_y0 = time.perf_counter()
+        res_wg = fsm_y._wait_gone('ld_likai', (1079, 599), 2.0, first_frame=f15_dim_pop)
+        dt_y = time.perf_counter() - t_y0
+        assert res_wg is True and dt_y < 0.3 and fsm_y._gone_frame is None, (
+            f'暗色确认弹窗下 _wait_gone 未立刻中断: res={res_wg}, dt={dt_y:.3f}s')
+        ok('Socket 截断防连点与暗色弹窗 _wait_gone 立即中断校验')
+
+        # 测试Z：on_frame 状态切换（battle → main）重置 no_match_since，战斗结束过渡黑屏不误触发 on_timeout
+        w_z = MockWorker(mimgs)
+        fsm_z = TaskFSM(w_z)
+        z_st = {'step': 0, 'timeouts': 0}
+        blank_z = np.zeros((640, 1136, 3), dtype=np.uint8)
+
+        def z_shot(tid):
+            z_st['step'] += 1
+            if z_st['step'] >= 4:
+                w_z.isRunning = False
+            return blank_z
+
+        def z_on_frame(f, scr):
+            # 前 2 帧在 battle 中共滞留 > 0.20s（远超 main.timeout=0.15s），第 3 帧切回 main
+            if z_st['step'] <= 2:
+                time.sleep(0.11)
+                return 'battle'
+            return 'main' if f.state == 'battle' else None
+
+        saved_z_shot = action.screenshot
+        action.screenshot = z_shot
+        try:
+            fsm_z.add_state('main', targets=['a'], on_frame=z_on_frame, match_mode='order',
+                            timeout=0.15, on_timeout=lambda f: z_st.__setitem__('timeouts', z_st['timeouts'] + 1),
+                            no_match_sleep=(0.005, 0.005))
+            fsm_z.add_state('battle', targets=['b'], on_frame=z_on_frame, match_mode='order',
+                            no_match_sleep=(0.005, 0.005))
+            fsm_z.run('main', float('inf'))
+        finally:
+            action.screenshot = saved_z_shot
+        assert z_st['timeouts'] == 0, f'battle→main 切态未重置 no_match_since 导致误触发 timeout: {z_st}'
+        ok('on_frame 切态重置无匹配计时器防战斗结束误降频校验')
+
+        # 测试AA：关底非“极”评级底页通过 ld_end_stat 退出 + 弹窗关闭绝不复用底层 ld_likai 旧帧
+        f18_no_ji = ld_frames['18_底页.png'].copy()
+        f18_no_ji[60:280, 40:260] = 20  # 抹除“极”字，模拟“优/良”等其他评级
+        assert not action.locate(f18_no_ji, ld_imgs['ld_end_ji'], 0)
+        assert action.locate(f18_no_ji, ld_imgs['ld_end_stat'], 0), '非极评级底页未命中 ld_end_stat'
+        w_aa1 = Worker(0)
+        w_aa1.cishu_max = 1
+        w_aa1.isRunning = True
+        w_aa1.imgs = ld_imgs
+        w_aa1.message_output = lambda m: None
+        w_aa1.sleep_fast = lambda t=0: not w_aa1.isRunning
+        aa1_clicks = []
+        sv_aa1 = (action.screenshot, action.click_and_verify)
+        action.screenshot = lambda tid: f18_no_ji.copy()
+        action.click_and_verify = lambda pos, tid, ref, **k: (aa1_clicks.append(list(pos)),
+                                                              setattr(w_aa1, 'isRunning', False), True)[2]
+        try:
+            w_aa1.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_aa1
+        assert len(aa1_clicks) == 1 and aa1_clicks[0][0] < 240 and aa1_clicks[0][1] < 240, (
+            f'非极评级底页未点击左侧退出: {aa1_clicks}')
+
+        # AA2: ld_popup_queren 关闭确认帧仍残留底层 ld_likai 时，下一轮必须重新截屏（绝不复用旧帧误点离开/唤息）
+        f_pop_only = np.zeros((640, 1136, 3), dtype=np.uint8)
+        f_pop_only[368:368 + pq_img.shape[0], 596:596 + pq_img.shape[1]] = pq_img
+        aa2_st = {'shots': 0, 'clicks': []}
+        w_aa2 = Worker(0)
+        w_aa2.cishu_max = 1
+        w_aa2.isRunning = True
+        w_aa2.imgs = ld_imgs
+        w_aa2.message_output = lambda m: None
+        w_aa2.sleep_fast = lambda t=0: not w_aa2.isRunning
+
+        def aa2_shot(tid):
+            aa2_st['shots'] += 1
+            return f_pop_only.copy() if aa2_st['shots'] == 1 else ld_frames['09_鏖战.png'].copy()
+
+        def aa2_cav(pos, tid, ref, **k):
+            aa2_st['clicks'].append(list(pos))
+            if len(aa2_st['clicks']) == 1:
+                # 模拟弹窗刚关闭瞬间确认帧仍残存底层 ld_likai
+                action._last_verify_frame[tid] = ld_frames['15_淬炼之屿点击右下角离开.png'].copy()
+            else:
+                w_aa2.isRunning = False
+            return True
+
+        sv_aa2 = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = aa2_shot, aa2_cav
+        try:
+            w_aa2.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_aa2
+        assert aa2_st['shots'] == 2 and len(aa2_st['clicks']) == 2 and aa2_st['clicks'][1][0] < 700, (
+            f'弹窗关闭误复用了底层 ld_likai 旧帧: {aa2_st}')
+        ok('非极评级 ld_end_stat 结算退出与弹窗关闭禁复用防误触校验')
+
+        # 测试AB：ld_kaiqi_start 被 jujue 打断不重复计次 + 陈旧 pending_mark(>15s)不误标关底 Boss
+        f03_jujue = ld_frames['03_开启.png'].copy()
+        jj_ab = ld_imgs['jujue'][0]
+        f03_jujue[340:340 + jj_ab.shape[0], 720:720 + jj_ab.shape[1]] = jj_ab
+        ab_seq = ['03_开启.png', 'f03_jujue', '03_开启.png']
+        ab_frames = {'03_开启.png': ld_frames['03_开启.png'], 'f03_jujue': f03_jujue}
+        w_ab = Worker(0)
+        w_ab.cishu_max = 5
+        w_ab.isRunning = True
+        w_ab.imgs = ld_imgs
+        ab_msgs = []
+        w_ab.message_output = lambda m: ab_msgs.append(m)
+        w_ab.sleep_fast = lambda t=0: not w_ab.isRunning
+        ab_st = {'idx': 0}
+
+        def ab_shot(tid):
+            return ab_frames[ab_seq[min(ab_st['idx'], len(ab_seq) - 1)]].copy()
+
+        def ab_cav(pos, tid, ref, **k):
+            cur_i = ab_st['idx']
+            ab_st['idx'] += 1
+            if cur_i == 0:
+                return False  # 首次开启被 jujue 挡住未生效
+            if cur_i >= 2:
+                w_ab.isRunning = False
+            return True
+
+        sv_ab = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = ab_shot, ab_cav
+        try:
+            w_ab.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_ab
+        start_logs = [m for m in ab_msgs if '六道之门次数：' in m]
+        assert len(start_logs) == 1 and '1/5' in start_logs[0], f'jujue 打断开局导致重复计次: {start_logs}'
+        assert not any('本轮（第1轮）完成' in m for m in ab_msgs), f'不应误结算未完成轮次: {ab_msgs}'
+
+        # AB2: 陈旧 pending_mark（>15s 过期）进入关底 Boss 17_点击挑战.png 时不误标中间小怪
+        import yys as _yys_mod
+        ab2_seq = ['10_鏖战之屿.png', '17_点击挑战.png', '22_battle', '12_点击最后一个选择.png']
+        ab2_st = {'idx': 0, 'marks': [], 'shift': 0.0}
+        w_ab2 = Worker(0)
+        w_ab2.cishu_max = 1
+        w_ab2.isRunning = True
+        w_ab2.imgs = ld_imgs
+        w_ab2.message_output = lambda m: None
+        w_ab2.sleep_fast = lambda t=0: not w_ab2.isRunning
+        real_time = time.time
+
+        def ab2_shot(tid):
+            cur = ab2_seq[min(ab2_st['idx'], len(ab2_seq) - 1)]
+            if cur == '22_battle':
+                ab2_st['idx'] += 1
+            return q_frames[cur].copy()
+
+        def ab2_cav(pos, tid, ref, **k):
+            cur = ab2_seq[min(ab2_st['idx'], len(ab2_seq) - 1)]
+            if cur == '10_鏖战之屿.png':
+                ab2_st['shift'] = 20.0  # 模拟超过 15 秒后才到达关底 Boss 挑战页
+                ab2_st['idx'] += 1
+            elif cur == '12_点击最后一个选择.png':
+                w_ab2.isRunning = False
+            else:
+                ab2_st['idx'] += 1
+            return True
+
+        sv_ab2 = (action.screenshot, action.click_and_verify, action.touch, _yys_mod.time.time)
+        action.screenshot = ab2_shot
+        action.click_and_verify = ab2_cav
+        action.touch = lambda pos, tid: ab2_st['marks'].append(list(pos))
+        _yys_mod.time.time = lambda: real_time() + ab2_st['shift']
+        try:
+            w_ab2.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify, action.touch, _yys_mod.time.time = sv_ab2
+        assert len(ab2_st['marks']) == 0, f'过期 pending_mark 不应误标关底 Boss: {ab2_st["marks"]}'
+        ok('jujue 打断开局防重复计次与过期 pending_mark 不误标 Boss 校验')
+
+        # 测试AC：白童子翻车像素检测（跨皮肤血条/暗色遮罩免疫/阵亡秒退）+ 重打重标 + 关底 Boss 绝不退战
+        f25_path = os.path.join(ld_dir, '25_白童子.png')
+        if os.path.isfile(f25_path):
+            f25 = cv2.cvtColor(cv2.imdecode(np.fromfile(f25_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            assert Worker._boss_hp_dropped(f22) is False, '22 满血应判 False'
+            if '24_battle_peacock' in q_frames:
+                assert Worker._boss_hp_dropped(q_frames['24_battle_peacock']) is False, '24 孔雀满血应判 False'
+            assert Worker._boss_hp_dropped(f25) is True, '25 白童子掉血应判 True'
+            assert Worker._boss_hp_dropped((f22.astype(np.float32) * 0.35).astype(np.uint8)) is None, '暗色遮罩满血不应误判掉血'
+            assert Worker._boss_hp_dropped(np.full_like(f22, 255)) is None, '全白闪屏不应误判掉血'
+
+            ac_frames = dict(q_frames)
+            ac_frames['25_wipe'] = f25
+            # AC1: 鏖战遇白童子阵亡 → 点左上角返回 → 重新挑战 → 重进战斗再次标中间小怪 → 胜利
+            ac_seq = [
+                '10_鏖战之屿.png', '11_挑战.png', '22_battle', '25_wipe',
+                '21_重新挑战.png', '22_battle', '12_点击最后一个选择.png',
+            ]
+            w_ac = Worker(0)
+            w_ac.cishu_max = 1
+            w_ac.isRunning = True
+            w_ac.imgs = ld_imgs
+            w_ac.message_output = lambda m: None
+            w_ac.sleep_fast = lambda t=0: not w_ac.isRunning
+            ac_st = {'idx': 0, 'touches': []}
+
+            def ac_shot(tid):
+                cur = ac_seq[min(ac_st['idx'], len(ac_seq) - 1)]
+                if cur in ('22_battle', '25_wipe'):
+                    ac_st['idx'] += 1
+                return ac_frames[cur].copy()
+
+            def ac_cav(pos, tid, ref, **k):
+                cur = ac_seq[min(ac_st['idx'], len(ac_seq) - 1)]
+                action._last_verify_frame[tid] = np.zeros((640, 1136, 3), dtype=np.uint8)
+                if cur == '12_点击最后一个选择.png':
+                    w_ac.isRunning = False
+                else:
+                    ac_st['idx'] += 1
+                return True
+
+            sv_ac = (action.screenshot, action.click_and_verify, action.touch)
+            action.screenshot = ac_shot
+            action.click_and_verify = ac_cav
+            action.touch = lambda pos, tid: ac_st['touches'].append(list(pos))
+            try:
+                w_ac.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.touch = sv_ac
+            ret_taps = [p for p in ac_st['touches'] if p[0] < 60 and p[1] < 60]
+            mid_taps = [p for p in ac_st['touches'] if 525 <= p[0] <= 570 and 215 <= p[1] <= 255]
+            assert len(ret_taps) == 1 and len(mid_taps) == 2, (
+                f'翻车退战重标次数异常: ret={ret_taps}, mid={mid_taps}')
+
+            # AC2: 关底 Boss 即使掉血且我方阵亡也绝不触发左上角退战
+            ac_boss_seq = ['16_有幸运宝匣点击右下角离开.png', '17_点击挑战.png', '25_wipe', '25_wipe', '12_点击最后一个选择.png']
+            w_acb = Worker(0)
+            w_acb.cishu_max = 1
+            w_acb.isRunning = True
+            w_acb.imgs = ld_imgs
+            w_acb.message_output = lambda m: None
+            w_acb.sleep_fast = lambda t=0: not w_acb.isRunning
+            acb_st = {'idx': 0, 'touches': []}
+
+            def acb_shot(tid):
+                cur = ac_boss_seq[min(acb_st['idx'], len(ac_boss_seq) - 1)]
+                if cur == '25_wipe':
+                    acb_st['idx'] += 1
+                return ac_frames[cur].copy()
+
+            def acb_cav(pos, tid, ref, **k):
+                cur = ac_boss_seq[min(acb_st['idx'], len(ac_boss_seq) - 1)]
+                action._last_verify_frame[tid] = np.zeros((640, 1136, 3), dtype=np.uint8)
+                if cur == '12_点击最后一个选择.png':
+                    w_acb.isRunning = False
+                else:
+                    acb_st['idx'] += 1
+                return True
+
+            sv_acb = (action.screenshot, action.click_and_verify, action.touch)
+            action.screenshot = acb_shot
+            action.click_and_verify = acb_cav
+            action.touch = lambda pos, tid: acb_st['touches'].append(list(pos))
+            try:
+                w_acb.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.touch = sv_acb
+            assert len(acb_st['touches']) == 0, f'关底 Boss 不应触发退战或标怪: {acb_st["touches"]}'
+            ok('白童子翻车检测（跨皮肤血条/阵亡秒退/重打重标）与关底 Boss 免疫校验')
+
+            # 测试AD：纯掉血宽限计时（正常一波短掉血不误退 / 持续掉血超时退战 / 达重试上限防死循环）
+            f25_alive = f25.copy()
+            f25_alive[540:615, 580:1136] = 0  # 屏蔽“阵亡”印章，仅测纯血条掉血宽限逻辑
+            assert not action.locate(f25_alive, ld_imgs['ld_ally_dead'], 0)
+            assert Worker._boss_hp_dropped(f25_alive) is True
+            ad_frames = dict(ac_frames)
+            ad_frames['25_drop_only'] = f25_alive
+
+            # AD1: 正常一波清场（掉血 1 帧 < 宽限时长 即胜利结束）绝不误退
+            w_ad1 = Worker(0)
+            w_ad1.cishu_max = 1
+            w_ad1.isRunning = True
+            w_ad1.imgs = ld_imgs
+            w_ad1.LIUDAO_HP_DROP_RETREAT_SEC = 0.5
+            w_ad1.message_output = lambda m: None
+            w_ad1.sleep_fast = lambda t=0: not w_ad1.isRunning
+            ad1_seq = ['10_鏖战之屿.png', '11_挑战.png', '22_battle', '25_drop_only', '12_点击最后一个选择.png']
+            ad1_st = {'idx': 0, 'touches': []}
+
+            def ad1_shot(tid):
+                cur = ad1_seq[min(ad1_st['idx'], len(ad1_seq) - 1)]
+                if cur in ('22_battle', '25_drop_only'):
+                    ad1_st['idx'] += 1
+                return ad_frames[cur].copy()
+
+            def ad1_cav(pos, tid, ref, **k):
+                cur = ad1_seq[min(ad1_st['idx'], len(ad1_seq) - 1)]
+                action._last_verify_frame[tid] = np.zeros((640, 1136, 3), dtype=np.uint8)
+                if cur == '12_点击最后一个选择.png':
+                    w_ad1.isRunning = False
+                else:
+                    ad1_st['idx'] += 1
+                return True
+
+            sv_ad1 = (action.screenshot, action.click_and_verify, action.touch)
+            action.screenshot, action.click_and_verify = ad1_shot, ad1_cav
+            action.touch = lambda pos, tid: ad1_st['touches'].append(list(pos))
+            try:
+                w_ad1.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.touch = sv_ad1
+            assert not any(p[0] < 60 and p[1] < 60 for p in ad1_st['touches']), (
+                f'正常一波短掉血不应误退: {ad1_st["touches"]}')
+
+            # AD2: 持续掉血超宽限时长触发退战，且达到 MAX_RETREAT_RETRIES=2 后第 3 次不再退战防死循环
+            w_ad2 = Worker(0)
+            w_ad2.cishu_max = 1
+            w_ad2.isRunning = True
+            w_ad2.imgs = ld_imgs
+            w_ad2.LIUDAO_HP_DROP_RETREAT_SEC = 0.05
+            w_ad2.LIUDAO_MAX_RETREAT_RETRIES = 2
+            w_ad2.message_output = lambda m: None
+            w_ad2.sleep_fast = lambda t=0: not w_ad2.isRunning
+            ad2_seq = [
+                '10_鏖战之屿.png', '11_挑战.png',
+                '22_battle', '25_drop_only', '25_drop_only_wait', '21_重新挑战.png',
+                '22_battle', '25_drop_only', '25_drop_only_wait', '21_重新挑战.png',
+                '22_battle', '25_drop_only', '25_drop_only_wait', '12_点击最后一个选择.png',
+            ]
+            ad2_st = {'idx': 0, 'touches': []}
+
+            def ad2_shot(tid):
+                cur = ad2_seq[min(ad2_st['idx'], len(ad2_seq) - 1)]
+                if cur == '25_drop_only_wait':
+                    time.sleep(0.07)
+                    ad2_st['idx'] += 1
+                    return ad_frames['25_drop_only'].copy()
+                if cur in ('22_battle', '25_drop_only'):
+                    ad2_st['idx'] += 1
+                return ad_frames[cur].copy()
+
+            def ad2_cav(pos, tid, ref, **k):
+                cur = ad2_seq[min(ad2_st['idx'], len(ad2_seq) - 1)]
+                action._last_verify_frame[tid] = np.zeros((640, 1136, 3), dtype=np.uint8)
+                if cur == '12_点击最后一个选择.png':
+                    w_ad2.isRunning = False
+                else:
+                    ad2_st['idx'] += 1
+                return True
+
+            sv_ad2 = (action.screenshot, action.click_and_verify, action.touch)
+            action.screenshot, action.click_and_verify = ad2_shot, ad2_cav
+            action.touch = lambda pos, tid: ad2_st['touches'].append(list(pos))
+            try:
+                w_ad2.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.touch = sv_ad2
+            ad2_ret = [p for p in ad2_st['touches'] if p[0] < 60 and p[1] < 60]
+            ad2_mid = [p for p in ad2_st['touches'] if 525 <= p[0] <= 570 and 215 <= p[1] <= 255]
+            assert len(ad2_ret) == 2 and len(ad2_mid) == 3, (
+                f'掉血宽限退战与上限控制异常: ret={ad2_ret}, mid={ad2_mid}')
+            ok('纯掉血宽限计时（不误退正常一波 / 超时退战 / 连续上限防死循环）校验')
+
+        # 测试AE：宁息之屿购买道具弹窗（26.png）优先点左红“取消” (467,389)，关闭后立刻点右下角“离开”
+        f26_path = os.path.join(ld_dir, '26.png')
+        if os.path.isfile(f26_path):
+            f26 = cv2.cvtColor(cv2.imdecode(np.fromfile(f26_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            hit26 = action.locate_ordered(f26, ld_wants, multiscale=False)
+            assert hit26 is not None and hit26[0] == 'ld_buy_popup', f'26.png 未优先命中 ld_buy_popup: {hit26}'
+            # 模拟取消弹窗关闭后的宁息之屿界面（遮掉中央弹窗区域，保留右下角离开按钮）
+            f26_closed = f26.copy()
+            f26_closed[180:460, 340:780] = 20
+            ae_seq = [f26, f26_closed]
+            ae_st = {'idx': 0, 'clicks': []}
+            w_ae = Worker(0)
+            w_ae.cishu_max = 1
+            w_ae.isRunning = True
+            w_ae.imgs = ld_imgs
+            w_ae.message_output = lambda m: None
+            w_ae.sleep_fast = lambda t=0: not w_ae.isRunning
+
+            def ae_shot(tid):
+                return ae_seq[min(ae_st['idx'], len(ae_seq) - 1)].copy()
+
+            def ae_cav(pos, tid, ref, **k):
+                ae_st['clicks'].append(list(pos))
+                if ae_st['idx'] == 0:
+                    ae_st['idx'] = 1
+                    action._last_verify_frame[tid] = f26_closed.copy()
+                else:
+                    w_ae.isRunning = False
+                return True
+
+            sv_ae = (action.screenshot, action.click_and_verify)
+            action.screenshot, action.click_and_verify = ae_shot, ae_cav
+            try:
+                w_ae.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify = sv_ae
+            assert len(ae_st['clicks']) == 2, f'应先后点击取消与离开，实际: {ae_st["clicks"]}'
+            p_cancel, p_leave = ae_st['clicks']
+            assert 390 < p_cancel[0] < 544 and 364 < p_cancel[1] < 414, f'购买弹窗未点左侧取消: {p_cancel}'
+            assert p_leave[0] > 1000 and p_leave[1] > 530, f'取消后未点右下角离开: {p_leave}'
+            ok('宁息之屿购买道具弹窗取消→离开链路校验（26.png）')
+
+        # 测试AF：退战确认弹窗（27_退出战斗弹窗.png）双路智能分流校验
+        # AF1: 战斗已结算（背景为选技能页，无 ld_battle_ret）→ 点左红“取消”保留奖励，随后点最右技能选择
+        # AF2: 仍在战斗中（背景叠加暗色战斗页，有 ld_battle_ret）→ 点右黄“确定”退回岛屿重打
+        f27_path = os.path.join(ld_dir, '27_退出战斗弹窗.png')
+        if os.path.isfile(f27_path):
+            f27 = cv2.cvtColor(cv2.imdecode(np.fromfile(f27_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            hit27 = action.locate_ordered(f27, ld_wants, multiscale=False)
+            assert hit27 is not None and hit27[0] == 'ld_retreat_popup', f'27 未优先命中 ld_retreat_popup: {hit27}'
+            af1_seq = [f27, ld_frames['12_点击最后一个选择.png']]
+            af1_st = {'idx': 0, 'clicks': []}
+            w_af1 = Worker(0)
+            w_af1.cishu_max = 1
+            w_af1.isRunning = True
+            w_af1.imgs = ld_imgs
+            w_af1.message_output = lambda m: None
+            w_af1.sleep_fast = lambda t=0: not w_af1.isRunning
+
+            def af1_shot(tid):
+                return af1_seq[min(af1_st['idx'], len(af1_seq) - 1)].copy()
+
+            def af1_cav(pos, tid, ref, **k):
+                af1_st['clicks'].append(list(pos))
+                if af1_st['idx'] == 0:
+                    af1_st['idx'] = 1
+                    action._last_verify_frame[tid] = ld_frames['12_点击最后一个选择.png'].copy()
+                else:
+                    w_af1.isRunning = False
+                return True
+
+            sv_af1 = (action.screenshot, action.click_and_verify)
+            action.screenshot, action.click_and_verify = af1_shot, af1_cav
+            try:
+                w_af1.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify = sv_af1
+            assert len(af1_st['clicks']) == 2, f'AF1 点击数异常: {af1_st["clicks"]}'
+            assert 390 < af1_st['clicks'][0][0] < 544, f'战斗已结算时应点左红取消，实际: {af1_st["clicks"][0]}'
+            assert af1_st['clicks'][1][0] > 900, f'取消后应点最右技能选择，实际: {af1_st["clicks"][1]}'
+
+            # AF2: 构造战斗中弹出退战确认窗（暗化 25_白童子 + 粘贴 27 的中央弹窗）
+            f27_in_bat = (f25.astype(np.float32) * 0.45).astype(np.uint8)
+            f27_in_bat[190:450, 345:790] = f27[190:450, 345:790]
+            af2_st = {'clicks': []}
+            w_af2 = Worker(0)
+            w_af2.cishu_max = 1
+            w_af2.isRunning = True
+            w_af2.imgs = ld_imgs
+            w_af2.message_output = lambda m: None
+            w_af2.sleep_fast = lambda t=0: not w_af2.isRunning
+            sv_af2 = (action.screenshot, action.click_and_verify)
+            action.screenshot = lambda tid: f27_in_bat.copy()
+            action.click_and_verify = lambda pos, tid, ref, **k: (
+                af2_st['clicks'].append(list(pos)), setattr(w_af2, 'isRunning', False), True
+            )[2]
+            try:
+                w_af2.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify = sv_af2
+            assert len(af2_st['clicks']) == 1 and 590 < af2_st['clicks'][0][0] < 745, (
+                f'仍在战斗中弹出退战窗应点右黄确定，实际: {af2_st["clicks"]}')
+            ok('退战确认弹窗双路智能分流校验（战斗中点确定 / 已结算点取消）')
+
+        # 测试AG：关底结算万相赐福双倍掉落弹窗（28_万相赐福使用.png）优先点右黄“使用” → 关奖励卷轴 → 退结算底页
+        f28_path = os.path.join(ld_dir, '28_万相赐福使用.png')
+        if os.path.isfile(f28_path):
+            f28 = cv2.cvtColor(cv2.imdecode(np.fromfile(f28_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            hit28 = action.locate_ordered(f28, ld_wants, multiscale=False)
+            assert hit28 is not None and hit28[0] == 'ld_end_shiyong', f'28 未优先命中 ld_end_shiyong: {hit28}'
+            ag_seq = [f28, ld_frames['18_点击极点俩次.png'], ld_frames['18_底页.png']]
+            ag_st = {'idx': 0, 'clicks': []}
+            w_ag = Worker(0)
+            w_ag.cishu_max = 1
+            w_ag.isRunning = True
+            w_ag.imgs = ld_imgs
+            w_ag.message_output = lambda m: None
+            w_ag.sleep_fast = lambda t=0: not w_ag.isRunning
+
+            def ag_shot(tid):
+                return ag_seq[min(ag_st['idx'], len(ag_seq) - 1)].copy()
+
+            def ag_cav(pos, tid, ref, **k):
+                ag_st['clicks'].append(list(pos))
+                if ag_st['idx'] < len(ag_seq) - 1:
+                    ag_st['idx'] += 1
+                    action._last_verify_frame[tid] = ag_seq[ag_st['idx']].copy()
+                else:
+                    w_ag.isRunning = False
+                return True
+
+            sv_ag = (action.screenshot, action.click_and_verify)
+            action.screenshot, action.click_and_verify = ag_shot, ag_cav
+            try:
+                w_ag.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify = sv_ag
+            assert len(ag_st['clicks']) == 3, f'应依次点击使用/关卷轴/退底页，实际: {ag_st["clicks"]}'
+            p_use, p_scroll, p_base = ag_st['clicks']
+            assert 590 <= p_use[0] <= 700 and 370 <= p_use[1] <= 418, f'万相赐福未点右侧使用按钮: {p_use}'
+            assert p_scroll[0] < 240 and p_scroll[1] < 240, f'使用后未点左侧关闭奖励卷轴: {p_scroll}'
+            assert p_base[0] < 240 and p_base[1] < 240, f'关卷轴后未点左侧退出结算底页: {p_base}'
+            ok('关底结算万相赐福弹窗点击“使用”→关卷轴→退底页链路校验（28）')
 
     print(f'\n全部 {len(PASS)} 项测试通过')
 

@@ -214,5 +214,50 @@
       75,
       65
     ]
+  },
+  "ld_end_stat": {
+    "threshold": 0.8,
+    "roi": [
+      70,
+      305,
+      210,
+      70
+    ]
+  },
+  "ld_ally_dead": {
+    "threshold": 0.8,
+    "roi": [
+      580,
+      540,
+      556,
+      70
+    ]
+  },
+  "ld_buy_popup": {
+    "threshold": 0.84,
+    "roi": [
+      360,
+      230,
+      400,
+      110
+    ]
+  },
+  "ld_retreat_popup": {
+    "threshold": 0.84,
+    "roi": [
+      380,
+      225,
+      380,
+      95
+    ]
+  },
+  "ld_end_shiyong": {
+    "threshold": 0.86,
+    "roi": [
+      540,
+      340,
+      220,
+      110
+    ]
   }
 }
