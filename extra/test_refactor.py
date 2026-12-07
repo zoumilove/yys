@@ -1550,6 +1550,45 @@ def main():
             assert p_base[0] < 240 and p_base[1] < 240, f'关卷轴后未点左侧退出结算底页: {p_base}'
             ok('关底结算万相赐福弹窗点击“使用”→关卷轴→退底页链路校验（28）')
 
+        # 测试AH：协助悬赏封印弹窗（29_协助悬赏封印.png）优先点右上角关闭“×”(约720,77)，绝不误点接受/拒绝
+        f29_path = os.path.join(ld_dir, '29_协助悬赏封印.png')
+        if os.path.isfile(f29_path):
+            f29 = cv2.cvtColor(cv2.imdecode(np.fromfile(f29_path, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            hit29 = action.locate_ordered(f29, ld_wants, multiscale=False)
+            assert hit29 is not None and hit29[0] == 'ld_xuanshang_popup', f'29 未优先命中 ld_xuanshang_popup: {hit29}'
+            ah_seq = [f29, ld_frames['12_点击最后一个选择.png']]
+            ah_st = {'idx': 0, 'clicks': []}
+            w_ah = Worker(0)
+            w_ah.cishu_max = 1
+            w_ah.isRunning = True
+            w_ah.imgs = ld_imgs
+            w_ah.message_output = lambda m: None
+            w_ah.sleep_fast = lambda t=0: not w_ah.isRunning
+
+            def ah_shot(tid):
+                return ah_seq[min(ah_st['idx'], len(ah_seq) - 1)].copy()
+
+            def ah_cav(pos, tid, ref, **k):
+                ah_st['clicks'].append(list(pos))
+                if ah_st['idx'] == 0:
+                    ah_st['idx'] = 1
+                    action._last_verify_frame[tid] = ld_frames['12_点击最后一个选择.png'].copy()
+                else:
+                    w_ah.isRunning = False
+                return True
+
+            sv_ah = (action.screenshot, action.click_and_verify)
+            action.screenshot, action.click_and_verify = ah_shot, ah_cav
+            try:
+                w_ah.liudaofunc()
+            finally:
+                action.screenshot, action.click_and_verify = sv_ah
+            assert len(ah_st['clicks']) == 2, f'应先后点击关闭与技能选择，实际: {ah_st["clicks"]}'
+            p_close, p_skill = ah_st['clicks']
+            assert 700 <= p_close[0] <= 740 and 58 <= p_close[1] <= 96, f'悬赏弹窗未点右上角关闭×: {p_close}'
+            assert p_skill[0] > 900, f'关闭悬赏后未点最右技能选择: {p_skill}'
+            ok('协助悬赏封印弹窗点右上角关闭“×”→继续流程校验（29）')
+
     print(f'\n全部 {len(PASS)} 项测试通过')
 
 

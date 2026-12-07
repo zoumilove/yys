@@ -425,6 +425,7 @@ class Worker(QObject):
         'ld_putong': '普通怪', 'ld_jingying': '精英怪',
         'ld_tiaozhan': '挑战', 'ld_chongxin_tz': '重新挑战',
         'ld_huanxi_popup': '唤息弹窗取消', 'ld_buy_popup': '购买弹窗取消',
+        'ld_xuanshang_popup': '悬赏封印关闭',
         'ld_retreat_popup': '退战弹窗', 'ld_popup_queren': '弹窗确认',
         'ld_likai': '离开',
         'ld_jiangli': '获得奖励关闭', 'ld_end_shiyong': '万相赐福使用',
@@ -435,7 +436,7 @@ class Worker(QObject):
     # ============ 六道之门（净佛刹）配置 ============
     # 优先级：系统/弹窗(唤息取消优先于通用确认) > 关底结算 > 战后弹窗/选择 > 岛内操作 > 选岛(淬炼>神秘>宁息>鏖战>混沌) > 开局三步
     LIUDAO_TARGETS = [
-        'notili', 'jujue', 'ld_huanxi_popup', 'ld_buy_popup', 'ld_retreat_popup',
+        'notili', 'ld_xuanshang_popup', 'jujue', 'ld_huanxi_popup', 'ld_buy_popup', 'ld_retreat_popup',
         'ld_chongxin_tz', 'ld_popup_queren',
         'ld_end_shiyong', 'ld_end_jiangli', 'ld_end_ji', 'ld_end_stat',
         'ld_jiangli',
@@ -716,6 +717,7 @@ class Worker(QObject):
             'ld_chongxin_tz': (0.15, 0.25),
             'ld_likai': (0.20, 0.32),
             'ld_huanxi_popup': (0.10, 0.18),
+            'ld_xuanshang_popup': (0.10, 0.18),
             'ld_buy_popup': (0.10, 0.18),
             'ld_retreat_popup': (0.12, 0.22),
             'ld_popup_queren': (0.08, 0.15),
@@ -734,12 +736,12 @@ class Worker(QObject):
             'ld_map_aozhan': 2.0, 'ld_map_hundun': 2.0,
             'ld_title_shenmi': 1.5, 'ld_putong': 1.2, 'ld_jingying': 1.2,
             'ld_tiaozhan': 1.8, 'ld_chongxin_tz': 1.8, 'ld_likai': 1.8,
-            'ld_huanxi_popup': 1.2, 'ld_buy_popup': 1.2, 'ld_retreat_popup': 1.5, 'ld_popup_queren': 1.2,
+            'ld_huanxi_popup': 1.2, 'ld_xuanshang_popup': 1.2, 'ld_buy_popup': 1.2, 'ld_retreat_popup': 1.5, 'ld_popup_queren': 1.2,
             'ld_jiangli': 1.2, 'ld_end_shiyong': 1.5, 'ld_end_jiangli': 1.2, 'ld_end_ji': 1.5, 'ld_end_stat': 1.5,
         }
-        # 暗色遮罩弹窗中断：点击离开/开启弹出确认窗、购买/退战/赐福弹窗或体力弹窗时立刻结束 _wait_gone，避免白等
+        # 暗色遮罩弹窗中断：点击离开/开启弹出确认窗、悬赏/购买/退战/赐福弹窗或体力弹窗时立刻结束 _wait_gone，避免白等
         fsm.wait_gone_interrupts = (
-            'ld_huanxi_popup', 'ld_buy_popup', 'ld_retreat_popup',
+            'ld_xuanshang_popup', 'ld_huanxi_popup', 'ld_buy_popup', 'ld_retreat_popup',
             'ld_end_shiyong', 'ld_popup_queren', 'notili', 'jujue',
         )
         # 未确认消失时禁止重戳的冷却：覆盖位置重叠风险按钮（离开/唤息、开局右下三步）、万相赐福与选岛飞入动画（防补点砸中宁息商品卡）
@@ -893,7 +895,7 @@ class Worker(QObject):
             # 跳过 20+ 个非战斗模板扫描；战斗结束当帧切回 main 无缝接管结算/选技能
             if _is_in_battle(f, screen):
                 # 战斗中若有弹窗/未锁准备，先交由 battle 状态点击处理，不标怪也不重复点退战
-                for guard_k in ('jujue', 'zhunbei', 'ld_retreat_popup', 'ld_chongxin_tz', 'ld_popup_queren'):
+                for guard_k in ('ld_xuanshang_popup', 'jujue', 'zhunbei', 'ld_retreat_popup', 'ld_chongxin_tz', 'ld_popup_queren'):
                     gt = f._want_for(guard_k, screen)
                     if gt is not None and action.locate(screen, gt, 0, multiscale=ms):
                         f.hp_drop_since = None
@@ -948,7 +950,8 @@ class Worker(QObject):
                 f.worker.message_output('战斗结束，恢复检测')
             # 非战斗/非选怪过渡界面出现时，重置开局标中间小怪与连续退战上下文（避免串到关底Boss）
             if name not in ('ld_jingying', 'ld_putong', 'ld_tiaozhan', 'ld_chongxin_tz',
-                            'ld_retreat_popup', 'zhunbei', 'jujue', 'queding', 'queren', 'ld_popup_queren'):
+                            'ld_retreat_popup', 'ld_xuanshang_popup', 'zhunbei', 'jujue',
+                            'queding', 'queren', 'ld_popup_queren'):
                 f.pending_mark = ''
                 f.pending_mark_ts = 0.0
                 f.in_mark_battle = ''
@@ -970,6 +973,15 @@ class Worker(QObject):
                     f.worker.message_output('体力不足，六道之门脚本停止')
                     action.alarm(2)
                     f.stop()
+                return True
+
+            # 1.2 协助悬赏封印弹窗：点击右上角关闭“×”(相对标题中心 +142, +17 → 约 720, 77)，保留协作不拒绝
+            if name == 'ld_xuanshang_popup':
+                close_pos = (min(1120, int(pts[0]) + 142), min(620, int(pts[1]) + 17))
+                f.worker.message_output(f'检测到协助悬赏封印：点击右上角关闭 {close_pos}')
+                txt_roi = (max(0, pts[0] - w // 2 - 15), max(0, pts[1] - h // 2 - 15), w + 30, h + 30)
+                custom_click(f, name, close_pos, w=24, h=24, roi=txt_roi,
+                             gone=(name, pts, w, h))
                 return True
 
             # 1.5 误触唤息弹窗（“召唤宁息之屿”）：点击左侧红色“取消”按钮关闭，避免误花万相铃
@@ -1213,7 +1225,7 @@ class Worker(QObject):
                       verify_timeout=1.5, verify_retries=0, verify_threshold=0.03,
                       stuck_limit=5, on_stuck=on_stuck, diag_timeout=120)
         # 战斗快路径状态：仅扫描战斗中可能出现的少量模板（~5ms），保持轻快轮询以秒级感知战斗结束与退战弹窗
-        fsm.add_state('battle', targets=['jujue', 'zhunbei', 'ld_retreat_popup', 'ld_chongxin_tz', 'ld_popup_queren'],
+        fsm.add_state('battle', targets=['ld_xuanshang_popup', 'jujue', 'zhunbei', 'ld_retreat_popup', 'ld_chongxin_tz', 'ld_popup_queren'],
                       on_match=on_match, on_frame=on_frame, match_mode='order',
                       delay=(0.12, 0.22), no_match_sleep=(0.16, 0.24),
                       verify_poll=0.10, verify_first_poll=0.02,
