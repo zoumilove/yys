@@ -1032,9 +1032,24 @@ class Worker(QObject):
                     f.worker.message_output(f'六道之门次数：{f.count}/{f.worker.cishu_max}（开始计时）')
                 return None
 
-            # 4. 法器三选一（04）：仅在 1 号与 3 号之间随机选
+            # 4. 法器三选一（04）：仅在 1 号与 3 号之间随机选（若卡片仍在淡入少于 3 项，短等复查）
             if name == 'ld_xuanze_faqi':
                 all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_faqi'], 0, multiscale=ms)
+                if len(all_pts) < 3:
+                    if f.worker.sleep_fast(0.25):
+                        f.stop()
+                    screen2 = action.screenshot(f.worker.thread_id)
+                    if isinstance(screen2, np.ndarray):
+                        f._screen = screen2
+                        ms2 = f._use_multiscale(screen2)
+                        for hi_name in ('ld_xuanshang_popup', 'ld_retreat_popup', 'jujue'):
+                            hi_tpl = f._want_for(hi_name, screen2)
+                            if hi_tpl is not None and action.locate(screen2, hi_tpl, 0, multiscale=ms2):
+                                return True
+                        pts2 = action.locate(screen2, f.worker.imgs['ld_xuanze_faqi'], 0, multiscale=ms2)
+                        if not pts2:
+                            return True
+                        all_pts = pts2
                 pick = _pick_first_or_third(all_pts, pts)
                 btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)
                 f.worker.message_output(f'法器(1/3随机)选择：{pick}（共{len(all_pts) or 1}项）')
@@ -1042,16 +1057,59 @@ class Worker(QObject):
                              gone=(name, pick, w, h))
                 return True
 
-            # 5. 技能选择：4项（或最右x>=880，战后万相之赐）点最右侧；3项（开局技能）仅在 1/3 号随机选
+            # 5. 技能选择：按列位横坐标严格区分战后四选一(195/438/681/966)与开局三选一(288/569/850)
+            # 防四张卡片从左到右错峰淡入时，第4张(x≈966万相之赐)尚未出现就被误判成三选一点了前3项
             if name == 'ld_xuanze_skill':
                 all_pts = action.locate(f._screen, f.worker.imgs['ld_xuanze_skill'], 0, multiscale=ms)
                 if not all_pts:
                     all_pts = [pts]
+                _FOUR_COLS = (195, 438, 681, 966)
+                is_four_col = (
+                    len(all_pts) >= 4
+                    or any(min(abs(p[0] - x4) for x4 in _FOUR_COLS) <= 35 for p in all_pts)
+                )
                 rightmost = max(all_pts, key=lambda p: p[0])
-                if len(all_pts) >= 4 or rightmost[0] >= 880:
+                if is_four_col:
+                    if rightmost[0] < 880:
+                        if f.worker.sleep_fast(0.25):
+                            f.stop()
+                        screen2 = action.screenshot(f.worker.thread_id)
+                        if not isinstance(screen2, np.ndarray):
+                            return True
+                        f._screen = screen2
+                        ms2 = f._use_multiscale(screen2)
+                        for hi_name in ('ld_xuanshang_popup', 'ld_retreat_popup', 'jujue'):
+                            hi_tpl = f._want_for(hi_name, screen2)
+                            if hi_tpl is not None and action.locate(screen2, hi_tpl, 0, multiscale=ms2):
+                                return True
+                        pts2 = action.locate(screen2, f.worker.imgs['ld_xuanze_skill'], 0, multiscale=ms2)
+                        if not pts2:
+                            return True
+                        rightmost = max(pts2, key=lambda p: p[0])
+                        if rightmost[0] < 880:
+                            # 第4张卡仍未淡入，交还主循环等待，绝不误点前3项技能
+                            return True
                     pick = rightmost
                     f.worker.message_output(f'技能四选一点最右侧：{pick}')
                 else:
+                    if len(all_pts) < 3:
+                        if f.worker.sleep_fast(0.25):
+                            f.stop()
+                        screen2 = action.screenshot(f.worker.thread_id)
+                        if isinstance(screen2, np.ndarray):
+                            f._screen = screen2
+                            ms2 = f._use_multiscale(screen2)
+                            for hi_name in ('ld_xuanshang_popup', 'ld_retreat_popup', 'jujue'):
+                                hi_tpl = f._want_for(hi_name, screen2)
+                                if hi_tpl is not None and action.locate(screen2, hi_tpl, 0, multiscale=ms2):
+                                    return True
+                            pts2 = action.locate(screen2, f.worker.imgs['ld_xuanze_skill'], 0, multiscale=ms2)
+                            if not pts2:
+                                return True
+                            if (len(pts2) >= 4 or max(pts2, key=lambda p: p[0])[0] >= 880
+                                    or any(min(abs(p[0] - x4) for x4 in _FOUR_COLS) <= 35 for p in pts2)):
+                                return True
+                            all_pts = pts2
                     pick = _pick_first_or_third(all_pts, pts)
                     f.worker.message_output(f'开局技能(1/3随机)选择：{pick}（共{len(all_pts)}项）')
                 btn_roi = (max(0, pick[0] - w // 2 - 10), max(0, pick[1] - h // 2 - 10), w + 20, h + 20)

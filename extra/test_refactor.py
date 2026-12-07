@@ -1589,6 +1589,68 @@ def main():
             assert p_skill[0] > 900, f'关闭悬赏后未点最右技能选择: {p_skill}'
             ok('协助悬赏封印弹窗点右上角关闭“×”→继续流程校验（29）')
 
+        # 测试AI：技能四选一卡片错峰淡入防误选（首帧仅前 3 张卡出现、第 4 张万相之赐未淡入 → 绝不跌入三选一误点前 3 项）
+        f12_partial = ld_frames['12_点击最后一个选择.png'].copy()
+        f12_partial[470:555, 860:1060] = 0  # 遮挡第 4 张卡“选择”按钮，模拟左到右淡入过渡帧
+        assert len(action.locate(f12_partial, ld_imgs['ld_xuanze_skill'], 0, multiscale=False)) == 3
+        ai_st = {'shots': 0, 'clicked': None}
+        w_ai = Worker(0)
+        w_ai.cishu_max = 1
+        w_ai.isRunning = True
+        w_ai.imgs = ld_imgs
+        w_ai.message_output = lambda m: None
+        w_ai.sleep_fast = lambda t=0: not w_ai.isRunning
+
+        def ai_shot(tid):
+            ai_st['shots'] += 1
+            # 前 2 帧均为仅前 3 张卡淡入（验证连续未淡入也不误点），第 3 帧第 4 张卡完整出现
+            return f12_partial.copy() if ai_st['shots'] <= 2 else ld_frames['12_点击最后一个选择.png'].copy()
+
+        def ai_cav(pos, tid, ref, **k):
+            ai_st['clicked'] = list(pos)
+            w_ai.isRunning = False
+            return True
+
+        sv_ai = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = ai_shot, ai_cav
+        try:
+            w_ai.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_ai
+        assert ai_st['shots'] >= 3 and ai_st['clicked'] is not None and ai_st['clicked'][0] > 900, (
+            f'技能四选一淡入过渡帧误点了前 3 项技能: {ai_st}')
+
+        # AI2: 开局三选一仅中间第 2 张先淡入时，复查帧全出现后仍只点 1/3 号绝不点中间 2 号
+        f05_mid_only = ld_frames['05_选择.png'].copy()
+        f05_mid_only[470:555, 100:460] = 0
+        f05_mid_only[470:555, 700:1060] = 0
+        ai2_st = {'shots': 0, 'clicked': None}
+        w_ai2 = Worker(0)
+        w_ai2.cishu_max = 1
+        w_ai2.isRunning = True
+        w_ai2.imgs = ld_imgs
+        w_ai2.message_output = lambda m: None
+        w_ai2.sleep_fast = lambda t=0: not w_ai2.isRunning
+
+        def ai2_shot(tid):
+            ai2_st['shots'] += 1
+            return f05_mid_only.copy() if ai2_st['shots'] == 1 else ld_frames['05_选择.png'].copy()
+
+        def ai2_cav(pos, tid, ref, **k):
+            ai2_st['clicked'] = list(pos)
+            w_ai2.isRunning = False
+            return True
+
+        sv_ai2 = (action.screenshot, action.click_and_verify)
+        action.screenshot, action.click_and_verify = ai2_shot, ai2_cav
+        try:
+            w_ai2.liudaofunc()
+        finally:
+            action.screenshot, action.click_and_verify = sv_ai2
+        assert ai2_st['shots'] >= 2 and ai2_st['clicked'] is not None and not (450 < ai2_st['clicked'][0] < 700), (
+            f'开局三选一淡入复查仍误点了中间 2 号: {ai2_st}')
+        ok('技能四选一/开局三选一卡片淡入防抢跑误选校验')
+
     print(f'\n全部 {len(PASS)} 项测试通过')
 
 
