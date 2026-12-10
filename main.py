@@ -1,4 +1,4 @@
-import sys, time, os, datetime, configparser, importlib, argparse, html
+import sys, time, os, datetime, configparser, importlib, argparse, html, json
 from functools import partial
 import numpy as np
 from PyQt6.uic import loadUi
@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QVBoxLayout,
     QHBoxLayout,
+    QGridLayout,
     QMessageBox,
     QMainWindow,
     QTabWidget,
@@ -20,6 +21,18 @@ from PyQt6.QtGui import QIcon, QPixmap, QPainter, QPainterPath
 import action
 
 APP_TITLE = '大肥咪'
+
+
+def _load_app_version():
+    try:
+        vp = os.path.join(action.get_base_path(), 'version.json')
+        with open(vp, 'r', encoding='utf-8') as f:
+            ver = json.load(f).get('version')
+            if ver:
+                return f'v{ver}'
+    except Exception:
+        pass
+    return 'v1.0'
 
 # 全局样式表：暗金曜石 + 阴阳师朱红高端深色主题
 GLOBAL_QSS = """
@@ -566,7 +579,7 @@ class MainWindow(QMainWindow):
         title_label.setObjectName('brand_title')
         hdr_layout.addWidget(title_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        badge_label = QLabel('PRO', header)
+        badge_label = QLabel(_load_app_version(), header)
         badge_label.setObjectName('brand_badge')
         badge_label.setFixedHeight(20)
         badge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -650,7 +663,7 @@ class MainWindow(QMainWindow):
 
         _apply_windows_dark_titlebar(self)
 
-        # 默认使用模拟器：启动后自动检测并连接已运行的模拟器设备
+        # 启动时自动检测并按序连接已运行的模拟器设备
         QTimer.singleShot(0, self._startup_auto_connect)
 
     #------------------------------------------------------------
@@ -666,9 +679,11 @@ class MainWindow(QMainWindow):
 
     def _refresh_tab_title(self, thread_id):
         dev = action.devices_tab[thread_id] if thread_id < len(action.devices_tab) else None
-        dev_label = action.device_short_name(dev) if dev is not None else '未连接'
         prefix = '● ' if self.isRunning[thread_id] else ''
-        self.tabWidget.setTabText(thread_id, f'{prefix}设备{thread_id+1} · {dev_label}')
+        if dev is not None:
+            self.tabWidget.setTabText(thread_id, f'{prefix}{action.device_short_name(dev)}')
+        else:
+            self.tabWidget.setTabText(thread_id, f'{prefix}设备{thread_id+1} · 未连接')
 
     def _refresh_global_status(self):
         running_cnt = sum(1 for r in self.isRunning if r)
@@ -697,7 +712,7 @@ class MainWindow(QMainWindow):
         _set_prop(btn, 'connected', connected)
         if hasattr(page, 'label_device_badge'):
             page.label_device_badge.setText(
-                f'● ADB · {short_name}' if connected else '● 未连接'
+                f'● {short_name}' if connected else '● 未连接'
             )
             _set_prop(page.label_device_badge, 'connected', connected)
         if hasattr(page, 'label_tip'):
@@ -756,7 +771,7 @@ class MainWindow(QMainWindow):
             self._set_tab_device_ui(thread_id, connected=False)
 
     def _startup_auto_connect(self):
-        """启动时默认自动检测并连接模拟器 ADB 设备"""
+        """启动时自动检测并按序连接已运行的模拟器设备"""
         if self.nthread <= 0 or self._detecting:
             return
         self._detecting = True
@@ -776,15 +791,25 @@ class MainWindow(QMainWindow):
             self.append_log(0, '未检测到模拟器 ADB 设备，请启动模拟器并开启 ADB 调试后点击「连接 ADB」')
             self._run_next_pending()
             return
-        count = min(len(devices), self.nthread)
-        if count == 1:
-            self.append_log(0, '检测到模拟器 ADB 设备，正在自动连接…')
-        else:
-            self.append_log(0, f'检测到 {len(devices)} 个模拟器设备，正在自动连接至设备1~设备{count}…')
-        assigned = set(range(count))
-        self._pending_detect = [tid for tid in self._pending_detect if tid not in assigned]
-        for i in range(count):
-            self._attach_device(i, devices[i])
+        # 按在线列表顺序绑定到空闲标签页，跳过已被手动占用或正在连接中的标签页
+        free_tabs = [
+            i for i in range(self.nthread)
+            if action.devices_tab[i] is None and self.attach_threads[i] is None
+        ]
+        already_used = {d for d in action.devices_tab if d is not None}
+        to_bind = [d for d in devices if d not in already_used][:len(free_tabs)]
+        if not to_bind:
+            self._set_tab_device_ui(0, connected=(action.devices_tab[0] is not None),
+                                    short_name=action.device_short_name(action.devices_tab[0]) if action.devices_tab[0] else None)
+            self._run_next_pending()
+            return
+        names = '、'.join(action.device_short_name(d) for d in to_bind)
+        self.append_log(0, f'检测到 {len(devices)} 个在线模拟器，正在自动连接：{names}')
+        assigned_tabs = set()
+        for tid, serial in zip(free_tabs, to_bind):
+            assigned_tabs.add(tid)
+            self._attach_device(tid, serial)
+        self._pending_detect = [tid for tid in self._pending_detect if tid not in assigned_tabs]
         self._run_next_pending()
 
     def _start_detection(self, thread_id):
@@ -842,37 +867,60 @@ class MainWindow(QMainWindow):
             self.append_log(thread_id, '未检测到模拟器 ADB 设备，请确认模拟器已启动并开启 ADB 调试')
             self._run_next_pending()
             return
-        if len(devices) == 1:
-            serial = devices[0]
-        else:
-            serial = self._choose_device(devices)
-            if not serial:
-                self._set_tab_device_ui(thread_id, connected=False)
-                self.append_log(thread_id, '已取消选择模拟器设备')
-                self._run_next_pending()
-                return
+        serial = self._choose_device(devices, thread_id)
+        if not serial:
+            self._set_tab_device_ui(thread_id, connected=False)
+            self.append_log(thread_id, '已取消选择模拟器设备')
+            self._run_next_pending()
+            return
         self.append_log(thread_id, f'正在连接模拟器：{action.device_short_name(serial)}')
         self._attach_device(thread_id, serial)
         self._run_next_pending()
 
-    def _choose_device(self, devices):
-        # popup window（必须在主线程）
-        msg_box = QMessageBox(self)
-        msg_box.setWindowTitle('选择模拟器设备')
-        msg_box.setText('检测到多个模拟器 ADB 设备，请选择本标签页使用的设备：')
-        # 按钮显示"序号. 端口号"（若已被其他标签页绑定则附带标注）
+    def _choose_device(self, devices, thread_id=0):
+        # 自定义深色网格选择弹窗（必须在主线程），带右上角关闭与底部「关闭」按钮
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f'选择模拟器（设备{thread_id + 1}）')
+        dlg.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, True)
+        dlg.setMinimumWidth(340)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(16, 16, 16, 14)
+        layout.setSpacing(12)
+
+        hint = QLabel(f'检测到 {len(devices)} 个在线模拟器，请选择要连接的设备：', dlg)
+        hint.setStyleSheet('color: #cfd4e4; font-size: 13px; font-weight: 600;')
+        layout.addWidget(hint)
+
         used = {dev: idx + 1 for idx, dev in enumerate(action.devices_tab) if dev is not None}
-        btn_serial = {}
-        for i, dev in enumerate(devices, 1):
-            label = f'{i}. {action.device_short_name(dev)}'
-            if dev in used:
-                label += f' (设备{used[dev]}已用)'
-            button = QPushButton(label)
-            btn_serial[button] = dev
-            msg_box.addButton(button, QMessageBox.ButtonRole.ActionRole)
-        msg_box.exec()
-        clicked = msg_box.clickedButton()
-        return btn_serial.get(clicked) if clicked else None
+        chosen = {'serial': None}
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        cols = 2 if len(devices) > 4 else 1
+        for idx, dev in enumerate(devices):
+            name = action.device_short_name(dev)
+            label = f'{name}  (设备{used[dev]}已用)' if dev in used else name
+            btn = QPushButton(label, dlg)
+            btn.setMinimumHeight(34)
+            btn.setToolTip(f'设备标识：{dev}')
+            btn.setStyleSheet(
+                'QPushButton { text-align: center; padding: 6px 14px; font-weight: 600; }'
+                + ('QPushButton { color: #8b90a6; border-color: #25283a; }' if dev in used else '')
+            )
+            btn.clicked.connect(lambda _=False, s=dev: (chosen.__setitem__('serial', s), dlg.accept()))
+            grid.addWidget(btn, idx // cols, idx % cols)
+        layout.addLayout(grid)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        btn_close = QPushButton('关闭', dlg)
+        btn_close.clicked.connect(dlg.reject)
+        footer.addWidget(btn_close)
+        layout.addLayout(footer)
+
+        _apply_windows_dark_titlebar(dlg)
+        dlg.exec()
+        return chosen['serial']
 
     def _on_attach_done(self, thread_id, ok):
         self.tab[thread_id].pushButton_restart.setEnabled(True)

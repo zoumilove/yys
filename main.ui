@@ -416,7 +416,7 @@
       <item>
        <widget class="QLabel" name="label_tip">
         <property name="text">
-         <string>默认自动连接模拟器，未连接时请点击「连接 ADB」</string>
+         <string>启动自动连接已开模拟器，也可点击「连接 ADB」手动选择</string>
         </property>
        </widget>
       </item>

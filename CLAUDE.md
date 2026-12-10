@@ -21,7 +21,7 @@ This is an automation script for the game **阴阳师 (Onmyoji/YYS)**. It uses i
 build.bat
 ```
 Or manually / 手动: `pyinstaller yys_script.spec --clean`
-Output / 输出: `dist/yys_script.exe`
+Output / 输出: `dist/bigCat_v<version>.exe` (reads `version.json`, current `dist/bigCat_v1.0.exe`; bump version by +1 on each formal release)
 
 ### Dependencies / 依赖
 ```
@@ -64,8 +64,8 @@ yys_script.spec  # PyInstaller build spec
    - `action.cheat(pos, w, h)` - humanized random offset / 拟人随机偏移
 
 ### Emulator Backend / 模拟器后端
-- **ADB mode (default)**: Automatically detects and connects running emulator instances on startup (LDPlayer / MuMu / PATH adb). Uses ADB Server Socket raw `screencap` (falls back to `adb exec-out screencap` / `-p` / `adb shell`) and `adb shell input swipe/tap`.
-  **ADB 模拟器模式（默认）**: 启动时自动检测并连接已运行的模拟器实例（雷电/MuMu/PATH adb）；优先直连 ADB Server Socket 原始帧截图，失败回退 `adb exec-out` / `adb shell`；点击与滑动通过 `input swipe/tap` 执行。
+- **ADB mode (emulator-only)**: Detects running emulator processes first (LDPlayer 14/9/4, MuMu 12, then registry & PATH) to avoid adb server version mismatches; filters strictly for `device` state, deduplicates `emulator-<even>` vs `127.0.0.1:<even+1>`, sorts by port number, and displays simplified emulator window names via `ldconsole.exe` / `MuMuManager.exe` instead of raw ports. Automatically connects running emulators on startup, and provides a manual device-chooser dialog with a Close button on "连接 ADB". Uses ADB Server Socket raw `screencap` (falls back to `adb exec-out screencap` / `-p` / `adb shell`) and `adb shell input swipe/tap`.
+  **ADB 模拟器模式（纯模拟器）**: 优先匹配正在运行的模拟器进程所在目录的 `adb.exe`（雷电 14/9/4、MuMu 12，再查注册表与 PATH），避免多版本 adb 冲突；仅保留 `device` 状态并去重、按端口号升序排列，界面优先直接显示模拟器名称（不暴露原始端口号）。启动时自动按序连接在线模拟器，手动点击「连接 ADB」弹出带「关闭」按钮的设备选择框。优先直连 ADB Server Socket 原始帧截图，失败回退 `adb exec-out` / `adb shell`；点击与滑动通过 `input swipe/tap` 执行。
 
 ### Diagnostics / 诊断
 When a task has no template match for `diag_timeout` seconds (per state), the FSM:

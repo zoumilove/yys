@@ -1,0 +1,14 @@
+{
+  "name": "bigCat",
+  "version": "1.0",
+  "date": "2026-12-11",
+  "rule": "每次发布正式版本时版本号 +1（如 1.0 -> 2.0），同步更新 version / date / history 并更新 CHANGELOG.md 后重新打包",
+  "history": [
+    {
+      "version": "1.0",
+      "exe": "bigCat_v1.0.exe",
+      "date": "2026-12-11",
+      "summary": "纯模拟器 ADB 模式、修复启动自动连接与雷电/MuMu端口识别、手动选设备弹窗新增关闭按钮并直接显示模拟器名称、新增个人突破/牌中幻境/罪狱试炼及寮突重构"
+    }
+  ]
+}

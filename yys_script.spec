@@ -1,4 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
+import json
+import os
+
+_ver_path = os.path.join(SPECPATH, 'version.json')
+with open(_ver_path, 'r', encoding='utf-8') as _vf:
+    _ver_cfg = json.load(_vf)
+EXE_NAME = f"{_ver_cfg['name']}_v{_ver_cfg['version']}"
 
 block_cipher = None
 
@@ -10,6 +17,7 @@ a = Analysis(
         ('main.ui', '.'),
         ('config.ini', '.'),
         ('icon.png', '.'),
+        ('version.json', '.'),
         ('yys/png', 'yys/png'),
         ('yys/templates.json', 'yys'),
     ],
@@ -40,7 +48,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='yys_script',
+    name=EXE_NAME,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

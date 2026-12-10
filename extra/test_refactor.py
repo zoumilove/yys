@@ -2717,9 +2717,44 @@ def main():
         assert any('个人突破券已耗尽（0/30' in m for m in zt_st['logs']), zt_st['logs']
         ok('个人突破 0 退次直打、自定义 2 退次真实战败防死循环与 0/30 零票停机校验')
 
-    # ---- 仅模拟器 ADB 模式校验（无桌面版回退） ----
+    # ---- 仅模拟器 ADB 模式 & 端口解析/去重/排序校验 ----
     for removed_attr in ('use_desktop', 'adb_enable', 'monitor', 'sct_instance', 'scalar', 'scaling_factor'):
         assert not hasattr(action, removed_attr), f'桌面版残留属性未清理: {removed_attr}'
+    assert action.device_port('emulator-5554') == 5554
+    assert action.device_port('127.0.0.1:16384') == 16384
+    assert action.device_port('usb-abc') is None
+    sv_titles = dict(action._device_titles)
+    sv_sub_ld = action.subprocess.run
+    sv_adb_ld, sv_ldc = action.adb_path, action.LDCONSOLE_PATH
+    try:
+        action._device_titles.clear()
+        action._device_titles['emulator-5554'] = '1'
+        assert action.device_short_name('emulator-5554') == '1'
+        assert action.device_short_name('emulator-5556') == '雷电2'
+        assert action.device_short_name('127.0.0.1:16384') == 'MuMu1'
+        assert action.device_short_name('127.0.0.1:16416') == 'MuMu2'
+        action._device_titles['127.0.0.1:16384'] = '大号'
+        assert action.device_short_name('127.0.0.1:16384') == '大号'
+        action.adb_path = 'adb'
+        action.LDCONSOLE_PATH = None
+        class _DevOut:
+            stdout = (
+                b'List of devices attached\r\n'
+                b'emulator-5564\tdevice\r\n'
+                b'127.0.0.1:5555\tdevice\r\n'
+                b'emulator-5554\tdevice\r\n'
+                b'emulator-5568\toffline\r\n'
+                b'emulator-5570\tunauthorized\r\n'
+                b'127.0.0.1:16384\tdevice\r\n'
+            )
+        action.subprocess.run = lambda *a, **k: _DevOut()
+        devs_parsed = action.list_devices(log=lambda _: None)
+        assert devs_parsed == ['emulator-5554', 'emulator-5564', '127.0.0.1:16384'], devs_parsed
+    finally:
+        action._device_titles.clear()
+        action._device_titles.update(sv_titles)
+        action.subprocess.run = sv_sub_ld
+        action.adb_path, action.LDCONSOLE_PATH = sv_adb_ld, sv_ldc
     sv_dev_none = action.devices_tab[:]
     try:
         action.devices_tab = [None]
@@ -2728,7 +2763,7 @@ def main():
         action.swipe((100, 100), 0, 50)
     finally:
         action.devices_tab = sv_dev_none
-    ok('纯模拟器 ADB 模式校验（无桌面版逻辑，未连接安全空操作）')
+    ok('纯模拟器 ADB 模式与端口去重/排序/窗口名校验')
 
     print(f'\n全部 {len(PASS)} 项测试通过')
 

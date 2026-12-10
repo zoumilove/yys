@@ -42,7 +42,9 @@ def get_data_path():
 # ============================================================
 devices_tab = [None]          # 每个线程绑定的ADB设备序列号
 adb_path = None
-ADB_IS_MUMU = False           # 当前adb是否来自MuMu（决定是否做端口扫描）
+ADB_IS_MUMU = False           # 当前adb是否来自MuMu（决定是否做全量端口扫描兜底）
+LDCONSOLE_PATH = None         # 雷电模拟器 ldconsole.exe 路径（用于读取多开窗口名称）
+_device_titles = {}           # serial → 模拟器窗口名称（如雷电多开名 "1" / "zoumi"）
 _imgs_cache = {}              # 游戏模板缓存 {game_name: {name: [img, thr, name, roi]}}
 _scale_cache = {}             # (模板名, 目标尺寸) → 最佳缩放比例
 _scale_retry_cd = {}          # 灰度区多尺度重试冷却时间
@@ -124,18 +126,166 @@ def _find_mumu_adb_from_registry():
     return None
 
 
+def _find_running_process_paths(target_names):
+    """Windows下查询正在运行的指定进程完整路径（Win32 API，无弹窗、无外部依赖）"""
+    if sys.platform != 'win32':
+        return {}
+    import ctypes
+    from ctypes import wintypes
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wintypes.DWORD),
+            ('cntUsage', wintypes.DWORD),
+            ('th32ProcessID', wintypes.DWORD),
+            ('th32DefaultHeapID', ctypes.POINTER(ctypes.c_ulong)),
+            ('th32ModuleID', wintypes.DWORD),
+            ('cntThreads', wintypes.DWORD),
+            ('th32ParentProcessID', wintypes.DWORD),
+            ('pcPriClassBase', ctypes.c_long),
+            ('dwFlags', wintypes.DWORD),
+            ('szExeFile', wintypes.WCHAR * 260),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    wanted = {n.lower() for n in target_names}
+    found = {}
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == wintypes.HANDLE(-1).value:
+        return found
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return found
+        buf = ctypes.create_unicode_buffer(1024)
+        while True:
+            exe_lower = pe.szExeFile.lower()
+            if exe_lower in wanted:
+                h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pe.th32ProcessID)
+                if h:
+                    try:
+                        size = wintypes.DWORD(len(buf))
+                        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                            p = buf.value
+                            lst = found.setdefault(exe_lower, [])
+                            if p and p not in lst:
+                                lst.append(p)
+                    finally:
+                        k32.CloseHandle(h)
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    except Exception:
+        pass
+    finally:
+        k32.CloseHandle(snap)
+    return found
+
+
+def _find_ld_adb_from_registry():
+    """从注册表查找雷电模拟器安装目录下的adb.exe（兼容LDPlayer14/9/4及自定义盘符）"""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    # HKCU\Software\leidian\* 下的 InstallDir（按版本号降序优先新版本如 LDPlayer14 > LDPlayer9）
+    candidates = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\leidian') as key:
+            n = winreg.QueryInfoKey(key)[0]
+            for i in range(n):
+                try:
+                    sub_name = winreg.EnumKey(key, i)
+                    with winreg.OpenKey(key, sub_name) as sub:
+                        loc = winreg.QueryValueEx(sub, 'InstallDir')[0]
+                        if loc:
+                            p = os.path.join(loc, 'adb.exe')
+                            if os.path.isfile(p):
+                                candidates.append((sub_name, p))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    return None
+
+
+def _set_ldconsole_for_adb(path):
+    """若 adb.exe 同目录存在 ldconsole.exe，则记录供读取多开窗口名"""
+    global LDCONSOLE_PATH
+    if path and os.path.isfile(path):
+        c = os.path.join(os.path.dirname(path), 'ldconsole.exe')
+        LDCONSOLE_PATH = c if os.path.isfile(c) else None
+    else:
+        LDCONSOLE_PATH = None
+
+
 def find_adb(log=print):
-    """查找adb路径：雷电/MuMu已知路径 → 注册表 → PATH。返回路径或None"""
-    global adb_path, ADB_IS_MUMU
+    """查找adb路径：运行中的模拟器进程 → 雷电已知路径/注册表 → MuMu已知路径/注册表 → 运行中的adb → PATH"""
+    global adb_path, ADB_IS_MUMU, LDCONSOLE_PATH
+    ADB_IS_MUMU = False
+    LDCONSOLE_PATH = None
     if sys.platform != 'win32':
         adb_path = 'adb'
         return adb_path
-    ld_path = "C:\\leidian\\LDPlayer9\\adb.exe"
-    if os.path.isfile(ld_path):
-        log('检测到雷电模拟器')
+
+    # 1. 优先匹配当前正在运行的模拟器进程所在目录，避免版本不一致导致杀掉模拟器内置 adb server
+    running = _find_running_process_paths((
+        'dnplayer.exe', 'dnconsole.exe',
+        'MuMuPlayer.exe', 'MuMuNxMain.exe', 'NemuPlayer.exe',
+        'adb.exe',
+    ))
+    for proc_name in ('dnplayer.exe', 'dnconsole.exe'):
+        for exe_path in running.get(proc_name, ()):
+            cand = os.path.join(os.path.dirname(exe_path), 'adb.exe')
+            if os.path.isfile(cand):
+                log(f'检测到运行中的雷电模拟器: {cand}')
+                adb_path = cand
+                ADB_IS_MUMU = False
+                _set_ldconsole_for_adb(cand)
+                return adb_path
+    for proc_name in ('mumuplayer.exe', 'mumunxmain.exe', 'nemuplayer.exe'):
+        for exe_path in running.get(proc_name, ()):
+            d = os.path.dirname(exe_path)
+            parent = os.path.dirname(d)
+            for cand in (
+                os.path.join(d, 'adb.exe'),
+                os.path.join(parent, 'shell', 'adb.exe'),
+                os.path.join(parent, 'nx_main', 'adb.exe'),
+            ):
+                if os.path.isfile(cand):
+                    log(f'检测到运行中的MuMu模拟器: {cand}')
+                    adb_path = cand
+                    ADB_IS_MUMU = True
+                    return adb_path
+
+    # 2. 雷电已知路径 + 注册表（兼容 C/D/E 盘及 LDPlayer14/9/4）
+    ld_paths = [
+        f'{drv}:\\{sub}\\adb.exe'
+        for drv in ('C', 'D', 'E')
+        for sub in ('leidian\\LDPlayer14', 'leidian\\LDPlayer9', 'LDPlayer\\LDPlayer9', 'leidian\\LDPlayer4')
+    ]
+    ld_path = next((p for p in ld_paths if os.path.isfile(p)), None) or _find_ld_adb_from_registry()
+    if ld_path:
+        log(f'检测到雷电模拟器: {ld_path}')
         adb_path = ld_path
         ADB_IS_MUMU = False
+        _set_ldconsole_for_adb(ld_path)
         return adb_path
+
+    # 3. MuMu 已知路径 + 注册表
     mumu_paths = [
         "D:\\mumu\\MuMuPlayer\\nx_main\\adb.exe",
         "C:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe",
@@ -147,10 +297,21 @@ def find_adb(log=print):
         if mumu_path:
             log(f'从注册表找到MuMu ADB: {mumu_path}')
     if mumu_path:
-        log('检测到MuMu模拟器')
+        log(f'检测到MuMu模拟器: {mumu_path}')
         adb_path = mumu_path
         ADB_IS_MUMU = True
         return adb_path
+
+    # 4. 已在运行的 adb.exe（确保与当前 adb server 同版本）
+    for exe_path in running.get('adb.exe', ()):
+        if os.path.isfile(exe_path):
+            log(f'使用运行中的ADB: {exe_path}')
+            adb_path = exe_path
+            ADB_IS_MUMU = ('mumu' in exe_path.lower() or 'nemu' in exe_path.lower())
+            _set_ldconsole_for_adb(exe_path)
+            return adb_path
+
+    # 5. PATH 兜底
     log('未找到ADB安装路径，尝试使用PATH启动ADB')
     found = shutil.which('adb')
     adb_path = found or 'adb'
@@ -160,15 +321,19 @@ def find_adb(log=print):
 
 
 def _netstat_candidates(ports):
-    """从netstat输出提取监听候选端口，按端口去重保序"""
+    """从netstat输出提取处于 LISTENING 状态的候选端口，按端口去重保序"""
     try:
-        ns = subprocess.run(['netstat', '-ano'], capture_output=True, text=True, timeout=3)
+        ns = subprocess.run(['netstat', '-ano'], capture_output=True,
+                            timeout=3, **_subprocess_kwargs())
+        out_str = (ns.stdout or b'').decode('gbk', errors='replace')
     except Exception:
         return []
     candidates, seen = [], set()
-    for line in ns.stdout.splitlines():
+    for line in out_str.splitlines():
         parts = line.split()
-        if len(parts) < 2:
+        if len(parts) < 4 or parts[0].upper() != 'TCP':
+            continue
+        if parts[3].upper() != 'LISTENING':
             continue
         addr = parts[1]
         if ':' not in addr:
@@ -189,81 +354,265 @@ def _netstat_candidates(ports):
 
 
 def connect_ports(log=print):
-    """MuMu端口发现：netstat预筛 + TCP并行探测 + adb connect。返回是否有连接成功"""
-    if not adb_path or not ADB_IS_MUMU:
+    """模拟器端口发现：启动 adb server，按需自动连接 MuMu 端口及雷电高序号/未挂载监听端口"""
+    if not adb_path:
         return False
-    # 先启动adb server（首次启动慢，给足超时；后续connect才能快速返回）
+    invis = _subprocess_kwargs()
+    # 先确保 adb server 就绪
     try:
-        subprocess.run([adb_path, 'start-server'], capture_output=True, check=False, timeout=10)
+        subprocess.run([adb_path, 'start-server'], capture_output=True, check=False,
+                       timeout=10, **invis)
     except Exception:
         pass
-    # 16384起+32共42个实例端口，另加老版MuMu 7555
+
+    # 1. MuMu 端口（16384起+32共42个实例 + 老版7555）：只要 netstat 发现监听或确认为 MuMu 即连接
     mumu_ports = set(range(16384, 16384 + 32 * 42, 32)) | {7555}
     candidates = _netstat_candidates(mumu_ports)
-    if not candidates:
-        # netstat未发现→全量扫描所有候选端口兜底
+    if not candidates and ADB_IS_MUMU:
         log('netstat未发现监听端口，全量扫描MuMu端口...')
         candidates = [('127.0.0.1', p) for p in sorted(mumu_ports)]
-    # TCP预检测：并行探测开放端口，只对开放端口执行adb connect（防火墙丢包时串行探测很慢）
-    if len(candidates) > 5:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            flags = ex.map(lambda c: _port_open(c[0], c[1]), candidates)
-            open_candidates = [c for c, ok in zip(candidates, flags) if ok]
-    else:
-        open_candidates = [c for c in candidates if _port_open(c[0], c[1])]
-    log(f'开放端口: {[f"{ip}:{port}" for ip, port in open_candidates]}')
-    if not open_candidates:
-        log('所有候选端口均未开放，跳过adb连接')
     connected = False
-    for ip, port in open_candidates:
-        mumu_ip = f'{ip}:{port}'
-        try:
-            out = subprocess.run([adb_path, 'connect', mumu_ip], shell=False,
-                                 capture_output=True, check=False, timeout=2)
-            out_str = (out.stdout + out.stderr).decode('utf-8', errors='replace')
-        except Exception:
-            out_str = 'timeout'
-        if 'connected' in out_str.lower() and 'cannot' not in out_str.lower():
-            log(f'成功连接 MuMu 端口 {mumu_ip}')
-            connected = True
-            # 不break：多开时连接所有实例，后续弹窗可逐个选择设备
+    if candidates:
+        if len(candidates) > 5:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=16) as ex:
+                flags = ex.map(lambda c: _port_open(c[0], c[1]), candidates)
+                open_candidates = [c for c, ok in zip(candidates, flags) if ok]
         else:
-            # 打印失败原因，便于定位端口问题
-            err = ' '.join(out_str.strip().splitlines())[:60]
-            log(f'端口 {mumu_ip} 连接失败: {err}')
-    if not connected:
-        log('未找到可用的MuMu模拟器端口')
-        log('提示：请在MuMu模拟器 设置→其他 中开启"ADB调试"，并确保模拟器已启动')
+            open_candidates = [c for c in candidates if _port_open(c[0], c[1])]
+        if open_candidates:
+            log(f'开放MuMu端口: {[f"{ip}:{port}" for ip, port in open_candidates]}')
+        elif ADB_IS_MUMU:
+            log('所有候选端口均未开放，跳过adb连接')
+        for ip, port in open_candidates:
+            mumu_ip = f'{ip}:{port}'
+            try:
+                out = subprocess.run([adb_path, 'connect', mumu_ip], shell=False,
+                                     capture_output=True, check=False, timeout=2, **invis)
+                out_str = (out.stdout + out.stderr).decode('utf-8', errors='replace')
+            except Exception:
+                out_str = 'timeout'
+            if 'connected' in out_str.lower() and 'cannot' not in out_str.lower():
+                log(f'成功连接 MuMu 端口 {mumu_ip}')
+                connected = True
+            else:
+                err = ' '.join(out_str.strip().splitlines())[:60]
+                log(f'端口 {mumu_ip} 连接失败: {err}')
+        if ADB_IS_MUMU and not connected:
+            log('未找到可用的MuMu模拟器端口')
+            log('提示：请在MuMu模拟器 设置→其他 中开启"ADB调试"，并确保模拟器已启动')
+
+    # 2. 雷电高序号实例补连（标准 adb 默认仅自动扫描 5554~5584，超出范围的奇端口通过 netstat 补连）
+    ld_extra_ports = set(range(5585, 5755, 2))
+    ld_extra = _netstat_candidates(ld_extra_ports)
+    if ld_extra:
+        existing = set()
+        try:
+            out = subprocess.run([adb_path, 'devices'], capture_output=True, timeout=5, **invis)
+            for line in out.stdout.decode('utf-8', errors='replace').splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    existing.add(parts[0])
+        except Exception:
+            pass
+        for ip, port in ld_extra:
+            emu_serial = f'emulator-{port - 1}'
+            addr = f'{ip}:{port}'
+            if emu_serial in existing or addr in existing:
+                continue
+            try:
+                out = subprocess.run([adb_path, 'connect', addr], shell=False,
+                                     capture_output=True, check=False, timeout=2, **invis)
+                out_str = (out.stdout + out.stderr).decode('utf-8', errors='replace')
+                if 'connected' in out_str.lower() and 'cannot' not in out_str.lower():
+                    log(f'补连雷电高端口 {addr}')
+                    connected = True
+            except Exception:
+                pass
     return connected
 
 
+def _refresh_mumu_titles():
+    """尝试通过 MuMuManager.exe 读取 MuMu 12 实例名称（adb_port → name），失败静默忽略"""
+    if not adb_path or not os.path.isfile(adb_path):
+        return
+    d = os.path.dirname(adb_path)
+    parent = os.path.dirname(d)
+    mgr = next(
+        (p for p in (
+            os.path.join(d, 'MuMuManager.exe'),
+            os.path.join(parent, 'shell', 'MuMuManager.exe'),
+            os.path.join(parent, 'nx_main', 'MuMuManager.exe'),
+        ) if os.path.isfile(p)),
+        None,
+    )
+    if not mgr:
+        return
+    try:
+        out = subprocess.run([mgr, 'info', '-v', 'all'], capture_output=True,
+                             timeout=5, **_subprocess_kwargs()).stdout
+        data = json.loads(out.decode('utf-8', errors='replace'))
+    except Exception:
+        return
+    items = [data] if isinstance(data, dict) and 'adb_port' in data else (
+        list(data.values()) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    )
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip()
+        port = item.get('adb_port')
+        if name and isinstance(port, int) and port > 0:
+            _device_titles[f'127.0.0.1:{port}'] = name
+            _device_titles[f'localhost:{port}'] = name
+
+
+def _refresh_device_titles():
+    """刷新模拟器窗口/实例名称映射（雷电 ldconsole / MuMu MuMuManager）"""
+    _device_titles.clear()
+    _refresh_ld_titles()
+    _refresh_mumu_titles()
+
+
+def _refresh_ld_titles():
+    """读取雷电多开窗口名称（idx → title），优先读 UTF-8 配置文件，再用 ldconsole list2 补全"""
+    base_dir = None
+    if LDCONSOLE_PATH and os.path.isfile(LDCONSOLE_PATH):
+        base_dir = os.path.dirname(LDCONSOLE_PATH)
+    elif adb_path and os.path.isfile(adb_path) and 'ldplayer' in adb_path.lower():
+        base_dir = os.path.dirname(adb_path)
+    # 1. 优先从 vms/config/leidian<idx>.config (UTF-8 JSON) 读取，完整支持中文/特殊字符
+    if base_dir:
+        cfg_dir = os.path.join(base_dir, 'vms', 'config')
+        if os.path.isdir(cfg_dir):
+            try:
+                for fn in os.listdir(cfg_dir):
+                    if not (fn.startswith('leidian') and fn.endswith('.config')):
+                        continue
+                    idx_str = fn[7:-7]
+                    if not idx_str.isdigit():
+                        continue
+                    idx = int(idx_str)
+                    try:
+                        with open(os.path.join(cfg_dir, fn), 'r', encoding='utf-8') as f:
+                            data = json.load(f)
+                        title = str(data.get('statusSettings.playerName') or '').strip()
+                        if title:
+                            _device_titles[f'emulator-{5554 + idx * 2}'] = title
+                            _device_titles[f'127.0.0.1:{5555 + idx * 2}'] = title
+                    except Exception:
+                        continue
+            except OSError:
+                pass
+    # 2. ldconsole list2 兜底补全（处理尚未生成/自定义位置的实例）
+    if not LDCONSOLE_PATH or not os.path.isfile(LDCONSOLE_PATH):
+        return
+    try:
+        out = subprocess.run([LDCONSOLE_PATH, 'list2'], capture_output=True,
+                             timeout=5, **_subprocess_kwargs()).stdout
+    except Exception:
+        return
+    for line in out.decode('gbk', errors='replace').splitlines():
+        parts = line.split(',')
+        if len(parts) < 2:
+            continue
+        try:
+            idx = int(parts[0].strip())
+        except ValueError:
+            continue
+        title = parts[1].strip()
+        if title:
+            _device_titles.setdefault(f'emulator-{5554 + idx * 2}', title)
+            _device_titles.setdefault(f'127.0.0.1:{5555 + idx * 2}', title)
+
+
+def device_port(serial):
+    """提取设备序列号中的数字端口号（127.0.0.1:16384 → 16384，emulator-5554 → 5554），无则返回 None"""
+    if not serial:
+        return None
+    host, sep, port = serial.rpartition(':')
+    if sep and host and port.isdigit():
+        return int(port)
+    if serial.startswith('emulator-') and serial[9:].isdigit():
+        return int(serial[9:])
+    return None
+
+
 def list_devices(log=print):
-    """adb devices → 有效设备序列号列表"""
+    """adb devices → 去重并按端口号升序排列的在线设备序列号列表（仅保留 device 状态）"""
     if not adb_path:
         return []
+    _refresh_device_titles()
     try:
         # 首次运行adb会先启动server，给足超时避免误报ADB error
-        out = subprocess.run([adb_path, 'devices'], capture_output=True, timeout=10)
+        out = subprocess.run([adb_path, 'devices'], capture_output=True,
+                             timeout=10, **_subprocess_kwargs())
         out_str = out.stdout.decode('utf-8', errors='replace')
     except Exception:
         log('ADB error')
         return []
-    log(out_str)
-    devices = []
+    log(out_str.strip())
+    raw_online = []
+    abnormal = []
     for line in out_str.splitlines():
         parts = line.split()
-        if len(parts) == 2 and 'offline' not in parts[1]:
-            devices.append(parts[0])
+        if len(parts) < 2 or parts[0] == 'List':
+            continue
+        serial, state = parts[0], parts[1]
+        if state == 'device':
+            raw_online.append(serial)
+        else:
+            abnormal.append(f'{serial} ({state})')
+    if abnormal:
+        log('提示：以下设备未就绪（启动中或离线），就绪后可重新点击连接：' + ', '.join(abnormal))
+
+    # 去重：若同一模拟器同时存在 emulator-<even> 与 127.0.0.1:<even+1>，保留 emulator-<even>
+    emu_ports = {
+        int(s[9:]) for s in raw_online
+        if s.startswith('emulator-') and s[9:].isdigit()
+    }
+    devices = []
+    seen = set()
+    for serial in raw_online:
+        if serial in seen:
+            continue
+        host, sep, port_str = serial.rpartition(':')
+        if sep and host in ('127.0.0.1', 'localhost') and port_str.isdigit():
+            p = int(port_str)
+            if (p - 1) in emu_ports:
+                continue
+        seen.add(serial)
+        devices.append(serial)
+
+    # 按端口号数值升序排列（无端口号的设备排在末尾按字典序）
+    devices.sort(key=lambda s: (0, device_port(s)) if device_port(s) is not None else (1, s))
     return devices
 
 
 def device_short_name(serial):
-    """设备显示名：雷电/MuMu等 ip:port 序列号只显示端口号（127.0.0.1:5555 → 5555），其余原样"""
-    host, sep, port = serial.rpartition(':')
-    if sep and host and port.isdigit():
-        return port
+    """设备简短显示名：优先使用模拟器自身窗口名（不直接暴露端口号）；无窗口名时按规则简化为易读名称"""
+    if not serial:
+        return ''
+    title = _device_titles.get(serial)
+    if title:
+        return title
+    p = device_port(serial)
+    if p is not None:
+        if 5554 <= p <= 5754:
+            idx = (p - 5554) // 2 + 1
+            return f'雷电{idx}'
+        if p == 7555:
+            return 'MuMu'
+        if p >= 16384 and (p - 16384) % 32 == 0:
+            idx = (p - 16384) // 32 + 1
+            return f'MuMu{idx}'
+        return f'模拟器{p}'
     return serial
+
+
+def device_title(serial):
+    """返回模拟器窗口名（如雷电多开标题），无则返回 None"""
+    return _device_titles.get(serial)
 
 
 def attach_device(thread_id, serial, log=print):
@@ -285,7 +634,7 @@ def attach_device(thread_id, serial, log=print):
         size = '1136x640' if w > h else '640x1136'
         try:
             subprocess.run([adb_path, '-s', serial, 'shell', 'wm', 'size', size],
-                           shell=False, timeout=10)
+                           shell=False, timeout=10, **_subprocess_kwargs())
         except Exception as e:
             devices_tab[thread_id] = None
             log(f'修改分辨率失败，断开ADB：{e}')
@@ -303,7 +652,7 @@ def reset_resolution(thread_id):
     msgs.append('重置安卓分辨率')
     try:
         subprocess.run([adb_path, '-s', serial, 'shell', 'wm', 'size', 'reset'],
-                       shell=False, timeout=10)
+                       shell=False, timeout=10, **_subprocess_kwargs())
     except Exception:
         msgs.append('重置分辨率命令执行失败')
     devices_tab[thread_id] = None
