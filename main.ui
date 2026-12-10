@@ -202,6 +202,70 @@
              </item>
             </layout>
            </item>
+           <item>
+            <widget class="QWidget" name="panel_retreat">
+             <layout class="QHBoxLayout" name="retreatRow">
+              <property name="spacing">
+               <number>6</number>
+              </property>
+              <property name="leftMargin">
+               <number>0</number>
+              </property>
+              <property name="topMargin">
+               <number>2</number>
+              </property>
+              <property name="rightMargin">
+               <number>0</number>
+              </property>
+              <property name="bottomMargin">
+               <number>0</number>
+              </property>
+              <item>
+               <widget class="QLabel" name="label_retreat">
+                <property name="toolTip">
+                 <string>场上仅剩 1 个未突破结界时的退战次数（0 = 不退直接攻破）</string>
+                </property>
+                <property name="text">
+                 <string>末个退次</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QLineEdit" name="lineEdit_retreat">
+                <property name="toolTip">
+                 <string>填写 0-99 的整数：场剩 1 个未突破时先退该次数保级，再攻破（0 = 不退）</string>
+                </property>
+                <property name="text">
+                 <string>4</string>
+                </property>
+                <property name="placeholderText">
+                 <string>0-99（0=不退）</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QPushButton" name="btn_retreat_0">
+                <property name="toolTip">
+                 <string>不退战，直接攻破</string>
+                </property>
+                <property name="text">
+                 <string>0</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QPushButton" name="btn_retreat_4">
+                <property name="toolTip">
+                 <string>默认退 4 次保级后再攻破</string>
+                </property>
+                <property name="text">
+                 <string>4</string>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
           </layout>
          </widget>
         </item>
@@ -325,7 +389,7 @@
       <item>
        <widget class="QLabel" name="label_device_badge">
         <property name="text">
-         <string>● 桌面模式</string>
+         <string>● 未连接</string>
         </property>
        </widget>
       </item>
@@ -352,7 +416,7 @@
       <item>
        <widget class="QLabel" name="label_tip">
         <property name="text">
-         <string>桌面版请将窗口置于主屏左上角</string>
+         <string>默认自动连接模拟器，未连接时请点击「连接 ADB」</string>
         </property>
        </widget>
       </item>

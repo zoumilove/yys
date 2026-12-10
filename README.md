@@ -13,10 +13,7 @@ pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/<br/>
 
 ## 这些是运行所需的库
 pip install opencv-python<br/>
-pip install pyautogui<br/>
-pip install mss<br/>
 pip install pyqt6<br/>
-pip install cv2<br/>
 
 
 # 3. 运行脚本

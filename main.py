@@ -180,10 +180,13 @@ QFrame#panel_count {
     border: 1px solid #222536;
     border-radius: 9px;
 }
-QLabel#label {
+QLabel#label, QLabel#label_retreat {
     color: #b4b9ce;
     font-size: 12px;
     font-weight: 600;
+}
+QWidget#panel_retreat {
+    background: transparent;
 }
 QLabel#label_preset_hint {
     color: #6d7288;
@@ -204,7 +207,8 @@ QLineEdit:focus {
     background-color: #1e2030;
 }
 QPushButton#btn_preset_10, QPushButton#btn_preset_50,
-QPushButton#btn_preset_100, QPushButton#btn_preset_inf {
+QPushButton#btn_preset_100, QPushButton#btn_preset_inf,
+QPushButton#btn_retreat_0, QPushButton#btn_retreat_4 {
     background-color: #1b1e2b;
     color: #a9afc6;
     border: 1px solid #2a2e42;
@@ -215,13 +219,15 @@ QPushButton#btn_preset_100, QPushButton#btn_preset_inf {
     font-weight: 600;
 }
 QPushButton#btn_preset_10:hover, QPushButton#btn_preset_50:hover,
-QPushButton#btn_preset_100:hover, QPushButton#btn_preset_inf:hover {
+QPushButton#btn_preset_100:hover, QPushButton#btn_preset_inf:hover,
+QPushButton#btn_retreat_0:hover, QPushButton#btn_retreat_4:hover {
     background-color: #262a3d;
     color: #f5f7fd;
     border-color: #e6b96a;
 }
 QPushButton#btn_preset_10:pressed, QPushButton#btn_preset_50:pressed,
-QPushButton#btn_preset_100:pressed, QPushButton#btn_preset_inf:pressed {
+QPushButton#btn_preset_100:pressed, QPushButton#btn_preset_inf:pressed,
+QPushButton#btn_retreat_0:pressed, QPushButton#btn_retreat_4:pressed {
     background-color: #151722;
 }
 
@@ -442,9 +448,9 @@ def _format_log_html(text):
     raw = str(text)
     if any(k in raw for k in ('错误', '异常', '失败', '体力不足', '无效选项', '请输入数字', '超出范围')):
         color = '#ff7582'
-    elif any(k in raw for k in ('未监测', '未选择', '卡住', '诊断', '排队', '断开', '回退')):
+    elif any(k in raw for k in ('未监测', '未检测', '未连接', '未选择', '已取消', '卡住', '诊断', '排队', '断开', '回退', '冷却中')):
         color = '#f2c063'
-    elif any(k in raw for k in ('次数', '已达上限', '已保存', '运行时间', '已结束', '连接成功', '监测到ADB')):
+    elif any(k in raw for k in ('胜利', '次数', '已达上限', '已保存', '运行时间', '已结束', '连接成功', '监测到', '检测到')):
         color = '#4ade80'
     elif any(k in raw for k in ('点击', '移动至')):
         color = '#7eb6ff'
@@ -516,6 +522,7 @@ class MainWindow(QMainWindow):
 
         self.tab = [None] * self.nthread
         self.threads = [None] * self.nthread
+        self.attach_threads = [None] * self.nthread
         self.workers = [game.Worker() for _ in range(self.nthread)]
         self.t_start = [None] * self.nthread
         self.isRunning = [False] * self.nthread
@@ -596,7 +603,7 @@ class MainWindow(QMainWindow):
         for i in range(self.nthread):
             page = loadUi(ui_path)
             self.tab[i] = page
-            self.tabWidget.addTab(page, f'设备{i+1} · 桌面')
+            self.tabWidget.addTab(page, f'设备{i+1} · 未连接')
 
             page.pushButton_start.clicked.connect(partial(self.start_stop, thread_id=i))
             page.pushButton_clear.clicked.connect(partial(self.click_clear, thread_id=i))
@@ -614,6 +621,14 @@ class MainWindow(QMainWindow):
                 btn = getattr(page, btn_name, None)
                 if btn is not None:
                     btn.clicked.connect(partial(self._set_count_preset, i, val))
+
+            # 个人突破末个退次设置（默认隐藏，选中支持该项的模式时显示）
+            if hasattr(page, 'panel_retreat'):
+                page.panel_retreat.setVisible(False)
+            for btn_name, val in (('btn_retreat_0', '0'), ('btn_retreat_4', '4')):
+                btn = getattr(page, btn_name, None)
+                if btn is not None:
+                    btn.clicked.connect(partial(self._set_retreat_preset, i, val))
 
             # 加载脚本默认功能
             for item in self.workers[i].func:
@@ -635,15 +650,23 @@ class MainWindow(QMainWindow):
 
         _apply_windows_dark_titlebar(self)
 
+        # 默认使用模拟器：启动后自动检测并连接已运行的模拟器设备
+        QTimer.singleShot(0, self._startup_auto_connect)
+
     #------------------------------------------------------------
     # UI 状态辅助
     #------------------------------------------------------------
     def _set_count_preset(self, thread_id, value):
         self.tab[thread_id].lineEdit.setText(value)
 
+    def _set_retreat_preset(self, thread_id, value):
+        page = self.tab[thread_id]
+        if hasattr(page, 'lineEdit_retreat'):
+            page.lineEdit_retreat.setText(value)
+
     def _refresh_tab_title(self, thread_id):
         dev = action.devices_tab[thread_id] if thread_id < len(action.devices_tab) else None
-        dev_label = action.device_short_name(dev) if dev is not None else '桌面'
+        dev_label = action.device_short_name(dev) if dev is not None else '未连接'
         prefix = '● ' if self.isRunning[thread_id] else ''
         self.tabWidget.setTabText(thread_id, f'{prefix}设备{thread_id+1} · {dev_label}')
 
@@ -674,12 +697,12 @@ class MainWindow(QMainWindow):
         _set_prop(btn, 'connected', connected)
         if hasattr(page, 'label_device_badge'):
             page.label_device_badge.setText(
-                f'● ADB · {short_name}' if connected else '● 桌面模式'
+                f'● ADB · {short_name}' if connected else '● 未连接'
             )
             _set_prop(page.label_device_badge, 'connected', connected)
         if hasattr(page, 'label_tip'):
             page.label_tip.setText(
-                'ADB 已就绪，支持后台窗口自动运行' if connected else '桌面版请将窗口置于主屏左上角'
+                '模拟器 ADB 已就绪，支持后台窗口自动运行' if connected else '请启动模拟器并开启 ADB 调试后点击「连接 ADB」'
             )
         self._refresh_tab_title(thread_id)
 
@@ -695,11 +718,20 @@ class MainWindow(QMainWindow):
                     page.label_tab_status.setText(f'● 运行中 {h:02d}:{m:02d}:{s:02d}')
 
     #------------------------------------------------------------
-    # 日志输出
+    # 日志输出（同步追加写入 logs/run_YYYYMMDD.log 便于事后排查）
     #------------------------------------------------------------
     def append_log(self, thread_id, text):
         tb = self.tab[thread_id].textBrowser
         tb.append(_format_log_html(text))
+        try:
+            logs_dir = os.path.join(action.get_data_path(), 'logs')
+            os.makedirs(logs_dir, exist_ok=True)
+            now = datetime.datetime.now()
+            log_file = os.path.join(logs_dir, f'run_{now.strftime("%Y%m%d")}.log')
+            with open(log_file, 'a', encoding='utf-8') as f:
+                f.write(f'[{now.strftime("%H:%M:%S")}][设备{thread_id + 1}] {text}\n')
+        except OSError:
+            pass
 
     # 清空日志按键
     def click_clear(self, thread_id):
@@ -713,6 +745,8 @@ class MainWindow(QMainWindow):
     # ADB 连接/断开（检测在后台线程执行，不阻塞界面）
     #------------------------------------------------------------
     def click_restart(self, thread_id):
+        if self.attach_threads[thread_id] is not None:
+            return
         if action.devices_tab[thread_id] is None:
             self._start_detection(thread_id)
         else:
@@ -721,13 +755,48 @@ class MainWindow(QMainWindow):
                 self.append_log(thread_id, m)
             self._set_tab_device_ui(thread_id, connected=False)
 
+    def _startup_auto_connect(self):
+        """启动时默认自动检测并连接模拟器 ADB 设备"""
+        if self.nthread <= 0 or self._detecting:
+            return
+        self._detecting = True
+        if hasattr(self.tab[0], 'label_device_badge'):
+            self.tab[0].label_device_badge.setText('● 检测中…')
+        self.append_log(0, '正在自动检测模拟器 ADB 设备…')
+        self.detect_thread = AdbDetectThread(self)
+        self.detect_thread.log.connect(partial(self.append_log, 0))
+        self.detect_thread.done.connect(self._on_startup_devices_detected)
+        self.detect_thread.finished.connect(partial(self._on_detect_finished, self.detect_thread))
+        self.detect_thread.start()
+
+    def _on_startup_devices_detected(self, devices):
+        self._detecting = False
+        if not devices:
+            self._set_tab_device_ui(0, connected=False)
+            self.append_log(0, '未检测到模拟器 ADB 设备，请启动模拟器并开启 ADB 调试后点击「连接 ADB」')
+            self._run_next_pending()
+            return
+        count = min(len(devices), self.nthread)
+        if count == 1:
+            self.append_log(0, '检测到模拟器 ADB 设备，正在自动连接…')
+        else:
+            self.append_log(0, f'检测到 {len(devices)} 个模拟器设备，正在自动连接至设备1~设备{count}…')
+        assigned = set(range(count))
+        self._pending_detect = [tid for tid in self._pending_detect if tid not in assigned]
+        for i in range(count):
+            self._attach_device(i, devices[i])
+        self._run_next_pending()
+
     def _start_detection(self, thread_id):
         if self._detecting:
             # 多标签页并发检测排队：当前检测完成后自动开始
-            self._pending_detect.append(thread_id)
-            self.append_log(thread_id, '正在检测ADB，本标签页已排队，检测完成后自动开始…')
+            if thread_id not in self._pending_detect:
+                self._pending_detect.append(thread_id)
+            self.append_log(thread_id, '正在检测模拟器 ADB，本标签页已排队，检测完成后自动开始…')
             return
         self._detecting = True
+        if hasattr(self.tab[thread_id], 'label_device_badge'):
+            self.tab[thread_id].label_device_badge.setText('● 检测中…')
         self.append_log(thread_id, '正在检测模拟器 ADB 设备…')
         self.detect_thread = AdbDetectThread(self)
         self.detect_thread.log.connect(partial(self.append_log, thread_id))
@@ -740,20 +809,37 @@ class MainWindow(QMainWindow):
         if getattr(self, 'detect_thread', None) is thread:
             self.detect_thread = None
 
-    def _on_attach_finished(self, thread):
-        if getattr(self, 'attach_thread', None) is thread:
-            self.attach_thread = None
+    def _on_attach_finished(self, thread_id, thread):
+        if self.attach_threads[thread_id] is thread:
+            self.attach_threads[thread_id] = None
 
     def _run_next_pending(self):
-        if self._pending_detect:
-            self._start_detection(self._pending_detect.pop(0))
+        while self._pending_detect:
+            tid = self._pending_detect.pop(0)
+            if action.devices_tab[tid] is None and self.attach_threads[tid] is None:
+                self._start_detection(tid)
+                return
+
+    def _attach_device(self, thread_id, serial):
+        if self.attach_threads[thread_id] is not None:
+            return
+        # 绑定期间禁用重连按钮，避免"连接中再点一下"走断开分支与绑定线程互相覆盖状态
+        page = self.tab[thread_id]
+        page.pushButton_restart.setEnabled(False)
+        if hasattr(page, 'label_device_badge'):
+            page.label_device_badge.setText('● 连接中…')
+        th = AdbAttachThread(serial, thread_id, self)
+        self.attach_threads[thread_id] = th
+        th.log.connect(partial(self.append_log, thread_id))
+        th.done.connect(partial(self._on_attach_done, thread_id))
+        th.finished.connect(partial(self._on_attach_finished, thread_id, th))
+        th.start()
 
     def _on_devices_detected(self, thread_id, devices):
         self._detecting = False
         if not devices:
-            action.use_desktop(thread_id)
-            self.append_log(thread_id, '未监测到ADB设备，默认使用桌面版')
-            self.append_log(thread_id, '请把桌面版窗口移动到第一个屏幕的左上角')
+            self._set_tab_device_ui(thread_id, connected=False)
+            self.append_log(thread_id, '未检测到模拟器 ADB 设备，请确认模拟器已启动并开启 ADB 调试')
             self._run_next_pending()
             return
         if len(devices) == 1:
@@ -761,29 +847,27 @@ class MainWindow(QMainWindow):
         else:
             serial = self._choose_device(devices)
             if not serial:
-                action.use_desktop(thread_id)
-                self.append_log(thread_id, '未选择设备，默认使用桌面版')
+                self._set_tab_device_ui(thread_id, connected=False)
+                self.append_log(thread_id, '已取消选择模拟器设备')
                 self._run_next_pending()
                 return
-        self.append_log(thread_id, '监测到ADB设备，默认使用安卓截图')
-        # 绑定期间禁用重连按钮，避免"连接中再点一下"走断开分支与绑定线程互相覆盖状态
-        self.tab[thread_id].pushButton_restart.setEnabled(False)
-        self.attach_thread = AdbAttachThread(serial, thread_id, self)
-        self.attach_thread.log.connect(partial(self.append_log, thread_id))
-        self.attach_thread.done.connect(partial(self._on_attach_done, thread_id))
-        self.attach_thread.finished.connect(partial(self._on_attach_finished, self.attach_thread))
-        self.attach_thread.start()
+        self.append_log(thread_id, f'正在连接模拟器：{action.device_short_name(serial)}')
+        self._attach_device(thread_id, serial)
         self._run_next_pending()
 
     def _choose_device(self, devices):
         # popup window（必须在主线程）
         msg_box = QMessageBox(self)
-        msg_box.setWindowTitle('选择安卓设备')
-        msg_box.setText('检测到多个 ADB 设备，请选择本标签页使用的设备：')
-        # 按钮显示"序号. 端口号"（如 1. 5555），按钮与真实序列号一一对应
+        msg_box.setWindowTitle('选择模拟器设备')
+        msg_box.setText('检测到多个模拟器 ADB 设备，请选择本标签页使用的设备：')
+        # 按钮显示"序号. 端口号"（若已被其他标签页绑定则附带标注）
+        used = {dev: idx + 1 for idx, dev in enumerate(action.devices_tab) if dev is not None}
         btn_serial = {}
         for i, dev in enumerate(devices, 1):
-            button = QPushButton(f'{i}. {action.device_short_name(dev)}')
+            label = f'{i}. {action.device_short_name(dev)}'
+            if dev in used:
+                label += f' (设备{used[dev]}已用)'
+            button = QPushButton(label)
             btn_serial[button] = dev
             msg_box.addButton(button, QMessageBox.ButtonRole.ActionRole)
         msg_box.exec()
@@ -795,21 +879,28 @@ class MainWindow(QMainWindow):
         if ok:
             short = action.device_short_name(action.devices_tab[thread_id])
             self._set_tab_device_ui(thread_id, connected=True, short_name=short)
+            self.append_log(thread_id, f'模拟器连接成功：{short}')
         else:
             self._set_tab_device_ui(thread_id, connected=False)
-            self.append_log(thread_id, 'ADB连接失败，已回退桌面版')
-            self.append_log(thread_id, '请把桌面版窗口移动到第一个屏幕的左上角')
+            self.append_log(thread_id, '模拟器 ADB 连接失败，请检查模拟器状态后重试')
 
     #------------------------------------------------------------
     # 任务列表/日志
     #------------------------------------------------------------
     # 选择脚本同时设置默认次数
     def click_list(self, thread_id):
-        lineEdit = self.tab[thread_id].lineEdit
-        listWidget = self.tab[thread_id].listWidget
+        page = self.tab[thread_id]
+        lineEdit = page.lineEdit
+        listWidget = page.listWidget
         index = listWidget.currentRow()
         if 0 <= index < len(self.workers[thread_id].func):
-            lineEdit.setText(str(self.workers[thread_id].func[index]['count_default']))
+            task_cfg = self.workers[thread_id].func[index]
+            lineEdit.setText(str(task_cfg['count_default']))
+            has_retreat = 'retreat_default' in task_cfg
+            if hasattr(page, 'panel_retreat'):
+                page.panel_retreat.setVisible(has_retreat)
+            if has_retreat and hasattr(page, 'lineEdit_retreat') and not page.lineEdit_retreat.text().strip():
+                page.lineEdit_retreat.setText(str(task_cfg['retreat_default']))
 
     # 自动显示最新日志
     def text_changed(self, thread_id):
@@ -830,6 +921,16 @@ class MainWindow(QMainWindow):
             self.workers[thread_id].isRunning = False
             self.isRunning[thread_id] = False
         elif listWidget.selectedItems() and not self.isRunning[thread_id]:
+            # 未绑定模拟器或绑定尚未完成时阻止启动
+            if self.attach_threads[thread_id] is not None:
+                self.append_log(thread_id, '正在连接模拟器，请稍候连接完成后再开始运行')
+                return
+            if action.devices_tab[thread_id] is None:
+                if self._detecting:
+                    self.append_log(thread_id, '正在自动检测模拟器，请稍候连接完成后再开始运行')
+                else:
+                    self.append_log(thread_id, '未连接模拟器设备，请先点击「连接 ADB」连接模拟器')
+                return
             # 已选择脚本，开始运行
             self.append_log(thread_id, f'开始执行：{listWidget.currentItem().text()}')
             index = listWidget.currentRow()
@@ -847,6 +948,22 @@ class MainWindow(QMainWindow):
             else:
                 cishu_max = float('inf')
 
+            # 个人突破末个结界退战次数校验
+            task_cfg = self.workers[thread_id].func[index] if 0 <= index < len(self.workers[thread_id].func) else {}
+            retreat_cnt = None
+            if 'retreat_default' in task_cfg:
+                page = self.tab[thread_id]
+                raw_ret = (page.lineEdit_retreat.text().strip()
+                           if hasattr(page, 'lineEdit_retreat') else str(task_cfg['retreat_default']))
+                try:
+                    retreat_cnt = int(raw_ret)
+                except ValueError:
+                    self.append_log(thread_id, '退战次数请输入数字（0-99）')
+                    return
+                if retreat_cnt < 0 or retreat_cnt > 99:
+                    self.append_log(thread_id, '退战次数超出范围（0-99）')
+                    return
+
             if index == 0:
                 # debug has to be on main thread
                 self.screen_show(thread_id)
@@ -858,6 +975,8 @@ class MainWindow(QMainWindow):
                 self.workers[thread_id] = game.Worker(thread_id)
                 self.workers[thread_id].index = index
                 self.workers[thread_id].cishu_max = cishu_max
+                if retreat_cnt is not None:
+                    self.workers[thread_id].grtp_retreat_count = retreat_cnt
                 # 初始化线程任务
                 self.workers[thread_id].moveToThread(self.threads[thread_id])
                 self.threads[thread_id].started.connect(self.workers[thread_id].run)
@@ -896,40 +1015,126 @@ class MainWindow(QMainWindow):
         pushButton_start.setEnabled(True)
         pushButton_restart.setEnabled(True)
 
-    # 屏幕截图和保存
-    def screen_show(self, thread_id):
+    # 单次截图并按时间戳保存，返回 (QImage, w, h, filename, saved) 或 None
+    def _capture_and_save(self, thread_id):
         from PyQt6.QtGui import QImage
         screen = action.screenshot(thread_id)
         if not isinstance(screen, np.ndarray):
             self.append_log(thread_id, '截图失败，请检查设备连接')
-            return
-        self.append_log(thread_id, f'截图分辨率: {screen.shape[1]}x{screen.shape[0]}')
+            return None
         h, w, ch = screen.shape
-        bytesPerLine = ch * w
-        image = QImage(screen.data, w, h, bytesPerLine, QImage.Format.Format_RGB888)
-        if image.save('screenshot.png'):
-            self.append_log(thread_id, '已保存截图到 screenshot.png')
+        self.append_log(thread_id, f'截图分辨率: {w}x{h}')
+        image = QImage(screen.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        data_dir = action.get_data_path()
+        ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        filename = f'screenshot_{ts}.png'
+        save_path = os.path.join(data_dir, filename)
+        if os.path.exists(save_path):
+            ts_ms = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]
+            filename = f'screenshot_{ts_ms}.png'
+            save_path = os.path.join(data_dir, filename)
+            seq = 1
+            while os.path.exists(save_path):
+                filename = f'screenshot_{ts_ms}_{seq}.png'
+                save_path = os.path.join(data_dir, filename)
+                seq += 1
+        saved = image.save(save_path)
+        if saved:
+            self.append_log(thread_id, f'已保存截图到 {filename}')
         else:
             self.append_log(thread_id, '保存截图失败')
+        return image, w, h, filename, saved
+
+    # 屏幕截图和保存（支持弹窗内连续手动截图）
+    def screen_show(self, thread_id):
+        from PyQt6.QtGui import QKeySequence, QShortcut
+        first = self._capture_and_save(thread_id)
+        if first is None:
+            return
 
         popup = QDialog(self)
-        popup.setWindowTitle(f'{APP_TITLE} - 屏幕截图 ({w}x{h})')
         popup_layout = QVBoxLayout(popup)
         popup_layout.setContentsMargins(14, 14, 14, 14)
         popup_layout.setSpacing(10)
 
-        pix = QPixmap.fromImage(image)
-        if w > 960:
-            pix = pix.scaledToWidth(960, Qt.TransformationMode.SmoothTransformation)
         popup_label = QLabel(popup)
-        popup_label.setPixmap(pix)
+        popup_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         popup_layout.addWidget(popup_label)
 
-        info_label = QLabel(f'分辨率：{w} × {h}   |   已保存至 screenshot.png', popup)
-        info_label.setStyleSheet('color: #8b90a6; font-size: 12px;')
-        popup_layout.addWidget(info_label)
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
 
-        popup.adjustSize()
+        info_label = QLabel(popup)
+        info_label.setStyleSheet('color: #8b90a6; font-size: 12px;')
+        footer.addWidget(info_label, 1)
+
+        btn_capture = QPushButton('再截一张 (Space)', popup)
+        btn_capture.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_capture.setAutoDefault(False)
+        btn_capture.setStyleSheet(
+            'QPushButton {'
+            '  background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #cf3733, stop:1 #ea5c54);'
+            '  color: #ffffff; border: 1px solid #ef746d; border-radius: 8px;'
+            '  font-weight: 700; padding: 6px 16px;'
+            '}'
+            'QPushButton:hover {'
+            '  background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #de433e, stop:1 #f26c65);'
+            '  border-color: #f7928c;'
+            '}'
+            'QPushButton:pressed { background: #a82825; }'
+            'QPushButton:disabled { background: #33292d; border-color: #42353b; color: #7d767e; }'
+        )
+        footer.addWidget(btn_capture)
+
+        btn_close = QPushButton('关闭', popup)
+        btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_close.setAutoDefault(False)
+        btn_close.clicked.connect(popup.accept)
+        footer.addWidget(btn_close)
+
+        popup_layout.addLayout(footer)
+
+        state = {'count': 0, 'size': None, 'busy': False}
+
+        def apply_shot(res):
+            image, w, h, filename, saved = res
+            state['count'] += 1
+            pix = QPixmap.fromImage(image)
+            if w > 960:
+                pix = pix.scaledToWidth(960, Qt.TransformationMode.SmoothTransformation)
+            popup_label.setPixmap(pix)
+            popup.setWindowTitle(f'{APP_TITLE} - 屏幕截图 ({w}x{h}) · 已截 {state["count"]} 张')
+            save_hint = f'已保存至 {filename}' if saved else '保存截图失败'
+            info_label.setStyleSheet(
+                'color: #8b90a6; font-size: 12px;' if saved else 'color: #ff7582; font-size: 12px;'
+            )
+            info_label.setText(f'第 {state["count"]} 张   |   分辨率：{w} × {h}   |   {save_hint}')
+            if state['size'] != (w, h):
+                state['size'] = (w, h)
+                popup.adjustSize()
+
+        def capture_next():
+            if state['busy']:
+                return
+            state['busy'] = True
+            btn_capture.setEnabled(False)
+            btn_capture.repaint()
+            try:
+                res = self._capture_and_save(thread_id)
+                if res is not None:
+                    apply_shot(res)
+                else:
+                    info_label.setStyleSheet('color: #ff7582; font-size: 12px;')
+                    info_label.setText(f'已截 {state["count"]} 张   |   本次截图失败，请检查设备连接')
+            finally:
+                btn_capture.setEnabled(True)
+                state['busy'] = False
+
+        btn_capture.clicked.connect(capture_next)
+        shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), popup)
+        shortcut.activated.connect(capture_next)
+
+        apply_shot(first)
         _apply_windows_dark_titlebar(popup)
         popup.exec()
 
@@ -941,7 +1146,8 @@ class MainWindow(QMainWindow):
             if self.workers[i] is not None:
                 self.workers[i].isRunning = False
         for t in [self.threads[i] for i in range(self.nthread)] + \
-                 [getattr(self, 'detect_thread', None), getattr(self, 'attach_thread', None)]:
+                 [self.attach_threads[i] for i in range(self.nthread)] + \
+                 [getattr(self, 'detect_thread', None)]:
             if t is not None:
                 try:
                     if t.isRunning():

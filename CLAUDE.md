@@ -25,7 +25,7 @@ Output / 输出: `dist/yys_script.exe`
 
 ### Dependencies / 依赖
 ```
-pip install pyqt6 opencv-python numpy mss pyautogui pyinstaller
+pip install pyqt6 opencv-python numpy pyinstaller
 ```
 
 ## Architecture / 架构
@@ -56,18 +56,16 @@ yys_script.spec  # PyInstaller build spec
    - Built-in: verified click, counting, diagnostics / 内置：验证点击、计次、诊断
 5. Worker uses `action.py` primitives:
    Worker 使用 `action.py` 底层接口：
-   - `action.screenshot(thread_id)` - capture screen (ADB or desktop), returns None on failure / 截图
+   - `action.screenshot(thread_id)` - capture emulator screen via ADB, returns None when disconnected or on failure / ADB 模拟器截图
    - `action.locate(screen, template)` - find template via cv2.matchTemplate / 模板匹配
    - `action.locate_best(target, wants)` - highest-score match among templates / 多模板取最高分
    - `action.click_and_verify(pos, tid, ref, roi)` - click, then verify screen changed (frame diff); retries on failure / 点击后用帧差验证生效，失败重试
-   - `action.touch(pos, thread_id)` - click (ADB tap or pyautogui) / 点击
+   - `action.touch(pos, thread_id)` - click via ADB swipe/tap / ADB 点击
    - `action.cheat(pos, w, h)` - humanized random offset / 拟人随机偏移
 
-### Dual Backend / 双后端支持
-- **ADB mode**: `adb exec-out screencap -p` (raw PNG, no CRLF corruption; falls back to `adb shell`) and `adb shell input swipe/tap`
-  **ADB 模式**: 优先 `adb exec-out` 截图（原始字节流），失败回退 `adb shell`
-- **Desktop mode**: Uses `mss` for screenshot and `pyautogui` for click; window must be at top-left of primary screen
-  **桌面模式**: 使用 mss 截图 + pyautogui 点击，窗口需放在主屏幕左上角
+### Emulator Backend / 模拟器后端
+- **ADB mode (default)**: Automatically detects and connects running emulator instances on startup (LDPlayer / MuMu / PATH adb). Uses ADB Server Socket raw `screencap` (falls back to `adb exec-out screencap` / `-p` / `adb shell`) and `adb shell input swipe/tap`.
+  **ADB 模拟器模式（默认）**: 启动时自动检测并连接已运行的模拟器实例（雷电/MuMu/PATH adb）；优先直连 ADB Server Socket 原始帧截图，失败回退 `adb exec-out` / `adb shell`；点击与滑动通过 `input swipe/tap` 执行。
 
 ### Diagnostics / 诊断
 When a task has no template match for `diag_timeout` seconds (per state), the FSM:
@@ -89,13 +87,8 @@ Templates in `yys/png/` are matched with 0.95 threshold. Key templates:
 When a new event tower (爬塔) starts, recapture `hd_tz.png` by: run screenshot function → manually crop the challenge button → save to `yys/png/hd_tz.png`.
 新活动爬塔开始时，更新 `hd_tz.png`：运行截图功能 → 手动裁剪挑战按钮区域 → 保存到 `yys/png/hd_tz.png`。
 
-### macOS Scaling / macOS 缩放
-On macOS, `mss` captures at half DPI by default. The code applies `scaling_factor=1/2` and resizes the capture back to 1136x700 via `cv2.resize`. ADB mode does not need this scaling.
-
 ### Helper Scripts / 辅助脚本
 - `check_mumu.py` - diagnose MuMu emulator ADB connectivity (checks installation paths, devices, ports)
-- `extra/test.py` - benchmark screenshot methods (mss vs PIL vs pyscreenshot)
-- `extra/region.py` - quick test for mss screen capture region
 
 ### Game Variants / 游戏变体
 The script supports multiple games via `config.ini` `game` setting or `-game` CLI flag:

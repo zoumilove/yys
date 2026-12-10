@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 """action.py - 核心自动化层
-截图（ADB/桌面双后端）、模板匹配（灰度+多尺度+峰值提取）、拟人化点击、
+截图（ADB 模拟器后端）、模板匹配（灰度+多尺度+峰值提取）、拟人化点击、
 点击有效性验证（帧差）、卡死诊断工具。本模块不依赖 Qt，可独立测试。
 
 模板结构: want = [img(RGB ndarray), 阈值, 名称, roi(x,y,w,h)|None]
 可选每模板配置: {game}/templates.json
     {"模板名": {"threshold": 0.93, "roi": [x, y, w, h]}}
 """
-import copy
 import json
 import os
 import random
@@ -18,9 +17,7 @@ import sys
 import time
 
 import cv2
-import mss
 import numpy as np
-import pyautogui
 
 # ============================================================
 # 路径工具
@@ -43,15 +40,9 @@ def get_data_path():
 # ============================================================
 # 全局状态
 # ============================================================
-pyautogui.FAILSAFE = False
 devices_tab = [None]          # 每个线程绑定的ADB设备序列号
-adb_enable = [False]          # 每个线程是否使用ADB截图
 adb_path = None
 ADB_IS_MUMU = False           # 当前adb是否来自MuMu（决定是否做端口扫描）
-scalar = False
-scaling_factor = 1
-monitor = {"top": 0, "left": 0, "width": 1136, "height": 700}
-sct_instance = None           # MSS实例缓存
 _imgs_cache = {}              # 游戏模板缓存 {game_name: {name: [img, thr, name, roi]}}
 _scale_cache = {}             # (模板名, 目标尺寸) → 最佳缩放比例
 _scale_retry_cd = {}          # 灰度区多尺度重试冷却时间
@@ -64,21 +55,15 @@ _last_verify_frame = {}       # thread_id → click_and_verify 确认生效时�
 
 
 def init_thread_variable(nthread):
-    global devices_tab, adb_enable
+    global devices_tab
     devices_tab = [None] * nthread
-    adb_enable = [False] * nthread
 
 
-def _update_monitor():
-    """按平台更新桌面截屏区域/缩放（macOS mss 半DPI缩放）"""
-    global scalar, scaling_factor, monitor
-    scalar = (sys.platform == 'darwin')
-    scaling_factor = 1 / 2 if scalar else 1
-    monitor = {"top": 0, "left": 0, "width": 1136, "height": 750 if scalar else 700}
-
-
-# 模块加载时即按平台初始化（macOS半DPI缩放），否则macOS首次启动截屏区域错误
-_update_monitor()
+def _get_device(thread_id):
+    """安全获取线程绑定的ADB设备序列号，未绑定或越界返回None"""
+    if thread_id is not None and 0 <= thread_id < len(devices_tab):
+        return devices_tab[thread_id]
+    return None
 
 
 # ============================================================
@@ -282,16 +267,13 @@ def device_short_name(serial):
 
 
 def attach_device(thread_id, serial, log=print):
-    """绑定线程到ADB设备：验证截图、按需修改分辨率。成功返回True"""
-    global scalar, scaling_factor
+    """绑定线程到ADB模拟器设备：验证截图、按需修改分辨率。成功返回True"""
     devices_tab[thread_id] = serial
-    adb_enable[thread_id] = True
     _raw_fail.pop(serial, None)
     _sock_fail.pop(serial, None)
     screen = screenshot(thread_id)
     if not isinstance(screen, np.ndarray):
         devices_tab[thread_id] = None
-        adb_enable[thread_id] = False
         log('截屏失败，断开ADB')
         return False
     h, w = screen.shape[:2]
@@ -306,39 +288,27 @@ def attach_device(thread_id, serial, log=print):
                            shell=False, timeout=10)
         except Exception as e:
             devices_tab[thread_id] = None
-            adb_enable[thread_id] = False
             log(f'修改分辨率失败，断开ADB：{e}')
             return False
-        log(f'修改成桌面版分辨率: {size}')
-    # ADB模式无需macOS缩放补偿
-    scalar = False
-    scaling_factor = 1
+        log(f'修改模拟器分辨率: {size}')
     return True
 
 
 def reset_resolution(thread_id):
     """断开ADB并重置设备分辨率，返回日志消息列表"""
     msgs = []
-    if not adb_enable[thread_id]:
+    serial = _get_device(thread_id)
+    if not serial:
         return msgs
     msgs.append('重置安卓分辨率')
     try:
-        subprocess.run([adb_path, '-s', devices_tab[thread_id], 'shell', 'wm', 'size', 'reset'],
+        subprocess.run([adb_path, '-s', serial, 'shell', 'wm', 'size', 'reset'],
                        shell=False, timeout=10)
     except Exception:
         msgs.append('重置分辨率命令执行失败')
     devices_tab[thread_id] = None
-    adb_enable[thread_id] = False
     msgs.append('已断开连接')
-    _update_monitor()
     return msgs
-
-
-def use_desktop(thread_id):
-    """切换到桌面版模式"""
-    devices_tab[thread_id] = None
-    adb_enable[thread_id] = False
-    _update_monitor()
 
 
 # ============================================================
@@ -490,40 +460,19 @@ def _adb_screenshot(serial):
 
 
 def screenshot(thread_id):
-    """截取当前线程对应屏幕（ADB或桌面），返回RGB ndarray，失败返回None"""
-    if adb_enable[thread_id] and devices_tab[thread_id]:
-        serial = devices_tab[thread_id]
-        if _sock_fail.get(serial, 0) < 3:
-            rgb = _adb_sock_screenshot(serial)
-            if rgb is not None:
-                _sock_fail[serial] = 0
-                return rgb
-            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
-        screen = _adb_screenshot(serial)
-    else:
-        global sct_instance
-        if sct_instance is None:
-            sct_instance = mss.mss()
-        try:
-            if scalar:
-                # macOS默认DPI缩放：缩小截屏区域后拉伸回原尺寸
-                m = copy.deepcopy(monitor)
-                m["width"] = int(m["width"] * scaling_factor)
-                m["height"] = int(m["height"] * scaling_factor)
-                screen = np.array(sct_instance.grab(m))
-                # MuMu助手默认拉伸4/3倍
-                screen = cv2.resize(screen,
-                                    (int(screen.shape[1] * 0.75), int(screen.shape[0] * 0.75)),
-                                    interpolation=cv2.INTER_LINEAR)
-            else:
-                screen = np.array(sct_instance.grab(monitor))
-        except Exception:
-            screen = None
+    """截取当前线程绑定模拟器的屏幕（ADB），返回RGB ndarray，未连接或失败返回None"""
+    serial = _get_device(thread_id)
+    if not serial:
+        return None
+    if _sock_fail.get(serial, 0) < 3:
+        rgb = _adb_sock_screenshot(serial)
+        if rgb is not None:
+            _sock_fail[serial] = 0
+            return rgb
+        _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+    screen = _adb_screenshot(serial)
     if screen is None:
         return None
-    # mss在部分平台返回BGRA 4通道
-    if len(screen.shape) == 3 and screen.shape[2] == 4:
-        screen = cv2.cvtColor(screen, cv2.COLOR_BGRA2BGR)
     return cv2.cvtColor(screen, cv2.COLOR_BGR2RGB)
 
 
@@ -628,7 +577,7 @@ def _locate_core(target, want_img, treshold, c_name, first_only=False, multiscal
         if len(_gray_tpl_cache) >= 512:
             _gray_tpl_cache.clear()
         _gray_tpl_cache[id(want_img)] = (want_img, want_gray)
-    # 优先使用缓存的缩放比例（按模板名+屏幕尺寸缓存，避免桌面/ADB不同分辨率互相污染）
+    # 优先使用缓存的缩放比例（按模板名+屏幕尺寸缓存，避免不同分辨率互相污染）
     cache_key = (c_name, target.shape)
     scale = _scale_cache.get(cache_key, 1.0) if multiscale else 1.0
     h, w = want_img.shape[:2]
@@ -924,50 +873,44 @@ def human_delay(lo, hi, distract_p=0.03, distract=(1.0, 3.0)):
 
 
 def touch(pos, thread_id):
-    """点击屏幕，参数pos为目标坐标"""
+    """点击模拟器屏幕（ADB），参数pos为目标坐标"""
+    serial = _get_device(thread_id)
+    if not serial:
+        return
     x, y = pos
-    if adb_enable[thread_id] and devices_tab[thread_id]:
-        serial = devices_tab[thread_id]
-        duration = random.randint(*PRESS_MS) if PRESS_DURATION else None
-        # 优先直连 ADB Server Socket（省去每次 ~55ms adb.exe 进程冷启动）
-        if _sock_fail.get(serial, 0) < 3:
-            if PRESS_DURATION:
-                rc_ok = _adb_sock_shell_rc(serial, f'input swipe {x} {y} {x} {y} {duration}')
-                if rc_ok is True:
-                    _sock_fail[serial] = 0
-                    return
-                if rc_ok is False:
-                    # swipe 不受支持但 Socket 通道正常：同通道回退 tap
-                    _sock_fail[serial] = 0
-                    _adb_sock_shell_rc(serial, f'input tap {x} {y}')
-                    return
-                _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
-            else:
-                rc_ok = _adb_sock_shell_rc(serial, f'input tap {x} {y}')
-                if rc_ok is not None:
-                    _sock_fail[serial] = 0
-                    return
-                _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
-        invis = _subprocess_kwargs()
+    duration = random.randint(*PRESS_MS) if PRESS_DURATION else None
+    # 优先直连 ADB Server Socket（省去每次 ~55ms adb.exe 进程冷启动）
+    if _sock_fail.get(serial, 0) < 3:
         if PRESS_DURATION:
-            # 优先用同起止点的 swipe 模拟真实按压时长（PRESS_MS）；
-            # 部分模拟器的 input 工具不支持带时长参数，执行失败时回退 tap
-            comm = [adb_path, "-s", serial, "shell", "input", "swipe",
-                    str(x), str(y), str(x), str(y), str(duration)]
-            ok = False
-            try:
-                ok = subprocess.run(comm, shell=False, timeout=10, **invis).returncode == 0
-            except Exception:
-                ok = False
-            if not ok:
-                # swipe失败（含超时等异常）时回退 tap
-                comm = [adb_path, "-s", serial, "shell", "input", "tap",
-                        str(x), str(y)]
-                try:
-                    subprocess.run(comm, shell=False, timeout=10, **invis)
-                except Exception:
-                    pass
+            rc_ok = _adb_sock_shell_rc(serial, f'input swipe {x} {y} {x} {y} {duration}')
+            if rc_ok is True:
+                _sock_fail[serial] = 0
+                return
+            if rc_ok is False:
+                # swipe 不受支持但 Socket 通道正常：同通道回退 tap
+                _sock_fail[serial] = 0
+                _adb_sock_shell_rc(serial, f'input tap {x} {y}')
+                return
+            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
         else:
+            rc_ok = _adb_sock_shell_rc(serial, f'input tap {x} {y}')
+            if rc_ok is not None:
+                _sock_fail[serial] = 0
+                return
+            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+    invis = _subprocess_kwargs()
+    if PRESS_DURATION:
+        # 优先用同起止点的 swipe 模拟真实按压时长（PRESS_MS）；
+        # 部分模拟器的 input 工具不支持带时长参数，执行失败时回退 tap
+        comm = [adb_path, "-s", serial, "shell", "input", "swipe",
+                str(x), str(y), str(x), str(y), str(duration)]
+        ok = False
+        try:
+            ok = subprocess.run(comm, shell=False, timeout=10, **invis).returncode == 0
+        except Exception:
+            ok = False
+        if not ok:
+            # swipe失败（含超时等异常）时回退 tap
             comm = [adb_path, "-s", serial, "shell", "input", "tap",
                     str(x), str(y)]
             try:
@@ -975,30 +918,55 @@ def touch(pos, thread_id):
             except Exception:
                 pass
     else:
-        # 桌面模式：先以随机速度移动鼠标再点击，模拟真人操作轨迹
-        pyautogui.moveTo(x, y, duration=random.uniform(0.08, 0.25))
-        pyautogui.click()
-
-
-def swipe(pos, thread_id, dy):
-    """屏幕滑动，dy为滑动距离（向上滑动）"""
-    x, y = pos
-    x1 = x
-    if y > dy:
-        y1 = y - dy
-    else:
-        y1 = 1
-    if adb_enable[thread_id]:
-        invis = _subprocess_kwargs()
-        comm = [adb_path, "-s", devices_tab[thread_id], "shell", "input", "touchscreen", "swipe",
-                str(x), str(y), str(x1), str(y1)]
+        comm = [adb_path, "-s", serial, "shell", "input", "tap",
+                str(x), str(y)]
         try:
             subprocess.run(comm, shell=False, timeout=10, **invis)
         except Exception:
             pass
-    else:
-        # 移动到起点并按下左键，拖动到终点后释放
-        pyautogui.moveTo(pos)
-        pyautogui.mouseDown(button='left')
-        pyautogui.dragTo(x, y1, duration=1)
-        pyautogui.mouseUp(button='left')
+
+
+def swipe(pos, thread_id, dy, duration=None):
+    """模拟器屏幕滑动（ADB）：dy>0 手指上滑（列表下滚），dy<0 手指下滑（列表上滚）。
+    duration: 可选滑动耗时（毫秒），增大时长可避免列表惯性飞滚；None 沿用旧默认行为。"""
+    serial = _get_device(thread_id)
+    if not serial:
+        return
+    x, y = int(pos[0]), int(pos[1])
+    x1 = x
+    y1 = max(1, y - int(dy))
+    ms = max(50, int(duration)) if duration is not None else None
+    if _sock_fail.get(serial, 0) < 3:
+        if ms is not None:
+            rc_ok = _adb_sock_shell_rc(serial, f'input swipe {x} {y} {x1} {y1} {ms}')
+            if rc_ok is True:
+                _sock_fail[serial] = 0
+                return
+            if rc_ok is False:
+                _sock_fail[serial] = 0
+                _adb_sock_shell_rc(serial, f'input touchscreen swipe {x} {y} {x1} {y1}')
+                return
+            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+        else:
+            rc_ok = _adb_sock_shell_rc(serial, f'input touchscreen swipe {x} {y} {x1} {y1}')
+            if rc_ok is not None:
+                _sock_fail[serial] = 0
+                return
+            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+    invis = _subprocess_kwargs()
+    if ms is not None:
+        comm = [adb_path, "-s", serial, "shell", "input", "swipe",
+                str(x), str(y), str(x1), str(y1), str(ms)]
+        ok = False
+        try:
+            ok = subprocess.run(comm, shell=False, timeout=10, **invis).returncode == 0
+        except Exception:
+            ok = False
+        if ok:
+            return
+    comm = [adb_path, "-s", serial, "shell", "input", "touchscreen", "swipe",
+            str(x), str(y), str(x1), str(y1)]
+    try:
+        subprocess.run(comm, shell=False, timeout=10, **invis)
+    except Exception:
+        pass

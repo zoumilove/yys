@@ -268,5 +268,221 @@
       320,
       90
     ]
+  },
+  "lt_tab_liao": {
+    "threshold": 0.85,
+    "roi": [
+      1055,
+      315,
+      75,
+      130
+    ]
+  },
+  "lt_jg": {
+    "threshold": 0.82,
+    "roi": [
+      240,
+      100,
+      840,
+      530
+    ]
+  },
+  "lt_medal_on": {
+    "threshold": 0.82,
+    "roi": [
+      445,
+      115,
+      500,
+      470
+    ]
+  },
+  "lt_medal_off": {
+    "threshold": 0.85,
+    "roi": [
+      445,
+      115,
+      500,
+      470
+    ]
+  },
+  "lt_fail_mark": {
+    "threshold": 0.84,
+    "roi": [
+      370,
+      110,
+      600,
+      480
+    ]
+  },
+  "lt_win": {
+    "threshold": 0.84,
+    "roi": [
+      590,
+      80,
+      330,
+      190
+    ]
+  },
+  "lt_lose": {
+    "threshold": 0.84,
+    "roi": [
+      560,
+      80,
+      340,
+      190
+    ]
+  },
+  "lt_reward": {
+    "threshold": 0.85,
+    "roi": [
+      440,
+      380,
+      260,
+      200
+    ]
+  },
+  "pz_entry_tingyuan": {
+    "threshold": 0.84,
+    "roi": [
+      1015,
+      295,
+      120,
+      125
+    ]
+  },
+  "pz_entry_main": {
+    "threshold": 0.84,
+    "roi": [
+      190,
+      145,
+      130,
+      210
+    ]
+  },
+  "pz_board_badge": {
+    "threshold": 0.85,
+    "roi": [
+      15,
+      90,
+      165,
+      50
+    ]
+  },
+  "pz_guide_continue": {
+    "threshold": 0.84,
+    "roi": [
+      580,
+      330,
+      485,
+      140
+    ]
+  },
+  "pz_battle_tiaozhan": {
+    "threshold": 0.85,
+    "roi": [
+      970,
+      465,
+      145,
+      120
+    ]
+  },
+  "pz_reward_popup": {
+    "threshold": 0.85,
+    "roi": [
+      425,
+      165,
+      285,
+      100
+    ]
+  },
+  "pz_next_confirm": {
+    "threshold": 0.86,
+    "roi": [
+      420,
+      240,
+      290,
+      85
+    ]
+  },
+  "pz_chest": {
+    "threshold": 0.78,
+    "roi": [
+      60,
+      170,
+      1040,
+      370
+    ]
+  },
+  "pz_portal": {
+    "threshold": 0.78,
+    "roi": [
+      60,
+      170,
+      1040,
+      370
+    ]
+  },
+  "pz_digits": {
+    "threshold": 0.85,
+    "roi": [
+      1030,
+      18,
+      65,
+      24
+    ]
+  },
+  "zy_entry_main": {
+    "threshold": 0.84,
+    "roi": [
+      165,
+      335,
+      85,
+      170
+    ]
+  },
+  "zy_tiaozhan": {
+    "threshold": 0.85,
+    "roi": [
+      965,
+      485,
+      160,
+      130
+    ]
+  },
+  "gr_tab_geren": {
+    "threshold": 0.85,
+    "roi": [
+      1055,
+      210,
+      75,
+      120
+    ]
+  },
+  "gr_broken": {
+    "threshold": 0.72,
+    "roi": [
+      120,
+      120,
+      895,
+      370
+    ]
+  },
+  "gr_zaici_tz": {
+    "threshold": 0.84,
+    "roi": [
+      690,
+      385,
+      155,
+      150
+    ]
+  },
+  "gr_retry_popup": {
+    "threshold": 0.85,
+    "roi": [
+      430,
+      215,
+      280,
+      70
+    ]
   }
 }

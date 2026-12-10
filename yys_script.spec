@@ -17,8 +17,6 @@ a = Analysis(
         'PyQt6',
         'cv2',
         'numpy',
-        'mss',
-        'pyautogui',
         'action',
         'yys',
         'yys.yys',
