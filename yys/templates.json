@@ -484,5 +484,104 @@
       280,
       70
     ]
+  },
+  "k28_tingyuan_tansuo": {
+    "threshold": 0.8,
+    "roi": [
+      480,
+      50,
+      260,
+      180
+    ]
+  },
+  "k28_world_zhuxian": {
+    "threshold": 0.84,
+    "roi": [
+      910,
+      130,
+      226,
+      75
+    ]
+  },
+  "k28_world_jjtp": {
+    "threshold": 0.84,
+    "roi": [
+      195,
+      590,
+      120,
+      48
+    ]
+  },
+  "k28_chapter28": {
+    "threshold": 0.9,
+    "roi": [
+      920,
+      190,
+      216,
+      330
+    ]
+  },
+  "k28_detail_ch28": {
+    "threshold": 0.92,
+    "roi": [
+      110,
+      0,
+      210,
+      65
+    ]
+  },
+  "k28_tansuo_btn": {
+    "threshold": 0.85,
+    "roi": [
+      910,
+      465,
+      190,
+      165
+    ]
+  },
+  "k28_map_anchor": {
+    "threshold": 0.85,
+    "roi": [
+      760,
+      555,
+      180,
+      75
+    ]
+  },
+  "k28_boss": {
+    "threshold": 0.82,
+    "roi": [
+      15,
+      100,
+      1106,
+      400
+    ]
+  },
+  "k28_monster": {
+    "threshold": 0.82,
+    "roi": [
+      15,
+      100,
+      1106,
+      400
+    ]
+  },
+  "k28_chest": {
+    "threshold": 0.82,
+    "roi": [
+      60,
+      160,
+      1016,
+      360
+    ]
+  },
+  "k28_boss_banner": {
+    "threshold": 0.82,
+    "roi": [
+      380,
+      240,
+      380,
+      150
+    ]
   }
 }

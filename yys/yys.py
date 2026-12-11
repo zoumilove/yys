@@ -436,6 +436,12 @@ class Worker(QObject):
         'zy_entry_main': '罪狱试炼入口', 'zy_tiaozhan': '罪狱试炼挑战',
         'gr_tab_geren': '个人突破列表', 'gr_broken': '已攻破标记',
         'gr_zaici_tz': '再次挑战', 'gr_retry_popup': '再次挑战确认弹窗',
+        'k28_tingyuan_tansuo': '庭院探索灯笼', 'k28_world_zhuxian': '大地图主线列表',
+        'k28_world_jjtp': '结界突破入口', 'k28_chapter28': '第二十八章',
+        'k28_detail_ch28': '第二十八章标题', 'k28_tansuo_btn': '探索',
+        'k28_map_anchor': '困28地图', 'k28_boss': '首领面灵气',
+        'k28_monster': '探索小怪', 'k28_chest': '场内宝箱',
+        'k28_boss_banner': '首领出现',
     }
 
     # ============ 六道之门（净佛刹）配置 ============
@@ -538,7 +544,47 @@ class Worker(QObject):
     GRTP_BLANK_DISMISS_POS = (568, 595)                   # 胜利/达摩/阶段达摩安全空白点击区
     GRTP_LOSE_EXIT_POS = (568, 608)                       # 真实战败页最底部「点击屏幕继续」退出区
     GRTP_BATTLE_RET_POS = (33, 29)                        # 战斗左上角退出按钮中心
+    GRTP_CLOSE_BTN = (1072, 118)                          # 结界突破面板右上角关闭「X」按钮中心
     GRTP_RETREAT_COOLDOWN_SEC = 1.5                       # 退战点击防连点冷却（秒）
+
+    # ============ 探索困28单刷 配置 ============
+    # 优先级：体力/悬赏弹窗 > 开箱获得奖励 > 战斗结算 > 场内宝箱/首领出现/BOSS/小怪 > 结界突破页 > 入口导航 > 副本内巡逻
+    K28_MAIN_TARGETS = [
+        'notili', 'ld_xuanshang_popup', 'jujue',
+        'pz_reward_popup',
+        'lt_win', 'ying', 'lt_reward', 'jiangli', 'lt_lose', 'shibai', 'jixu',
+        'k28_chest', 'k28_boss_banner', 'k28_boss', 'k28_monster',
+        'gr_tab_geren', 'lt_tab_liao',
+        'k28_tansuo_btn', 'k28_chapter28', 'k28_world_zhuxian',
+        'k28_tingyuan_tansuo', 'zhunbei',
+        'k28_map_anchor',
+    ]
+    K28_BATTLE_TARGETS = [
+        'notili', 'ld_xuanshang_popup', 'jujue', 'zhunbei',
+        'lt_win', 'ying', 'lt_reward', 'jiangli', 'lt_lose', 'shibai', 'jixu',
+        'k28_map_anchor',
+    ]
+    K28_WORLD_TICKET_ROI = (652, 14, 92, 26)              # 探索大地图顶栏突破券「X/30」区域 (x, y, w, h)
+    K28_DETAIL_TICKET_ROI = (825, 14, 70, 24)             # 第二十八章详情页顶栏突破券「X/30」区域 (x, y, w, h)
+    K28_TICKET_FULL = 30
+    K28_WORLD_JJTP_CLICK_Y_OFFSET = -25                   # 大地图底部「结界突破」文字向上偏移点圆形图标中心
+    K28_WORLD_JJTP_FALLBACK_POS = (257, 592)              # 大地图底部「结界突破」圆形图标默认中心
+    K28_WORLD_SWIPE_POS = (1020, 440)                     # 大地图右侧主线章节列表上滑位置
+    K28_WORLD_ZHUXIAN_POS = (988, 167)                    # 大地图右侧「主线」标签中心
+    K28_KUNNAN_SLICE = (275, 315, 20, 130)                # 详情页左侧「困难」按钮红度采样区 y0, y1, x0, x1
+    K28_KUNNAN_RB_MIN = 45.0                              # 选中红条 R-B ~97.1，未选中 ~9.5
+    K28_KUNNAN_BTN = (75, 295)                            # 详情页左侧「困难」按钮中心
+    K28_DETAIL_BACK_BTN = (35, 35)                        # 详情页左上角返回大地图按钮中心
+    K28_MAP_BRIGHTNESS_SLICE = (10, 60, 15, 75)           # 副本内左上角返回键亮度采样区（正常 ~104，暗色遮罩 ~26）
+    K28_MAP_BRIGHTNESS_MIN = 65.0
+    K28_BLANK_DISMISS_POS = (568, 595)                    # 结算页/开箱弹窗安全空白点击区
+    K28_WALK_RIGHT_POS = (890, 475)                       # 走廊向右移动安全地面点击区
+    K28_WALK_LEFT_POS = (320, 475)                        # 走廊向左移动安全地面点击区（避开左侧 x<=260 图标）
+    K28_CORRIDOR_ROI = (200, 120, 740, 320)               # 走廊背景帧差撞墙检测区
+    K28_WALK_WALL_DIFF = 0.03                             # 低于此帧差判定到达走廊尽头
+    K28_WALK_STEPS_PER_DIR = 3                            # 单方向连续步数上限，满则自动折返
+    K28_MAX_EMPTY_WALKS = 20                              # 连续无目标巡逻上限（防卡图死循环）
+    K28_MAX_CONSEC_FAILS = 3                              # 连续战败停机上限
 
     # ============ 御魂/御灵/活动爬塔 配置 ============
     YUHUN_COMMON_IMG = ['jujue', 'querenyuhun', 'zhidao', 'ying', 'jiangli', 'jiangli2',
@@ -574,17 +620,19 @@ class Worker(QObject):
             {'description': '1 寮突', 'func_name': self.liaotufunc, 'count_default': 240},
             {'description': '2 个人突破', 'func_name': self.grtpfunc, 'count_default': 30, 'retreat_default': 4},
             {'description': '3 御魂/御灵/活动爬塔', 'func_name': self.yuhunfunc, 'count_default': 240},
-            # {'description': '3 探索单刷', 'func_name': self.tansuofunc, 'count_default': 240},
-            {'description': '4 契灵单刷', 'func_name': self.qilingfunc, 'count_default': 240},
-            # {'description': '5 新号自动主线剧情', 'func_name': self.aotoNewbiePlot_func, 'count_default': 'inf'},
-            {'description': '5 六道之门(净佛刹)', 'func_name': self.liudaofunc, 'count_default': 10},
-            {'description': '6 牌中幻境', 'func_name': self.pzhjfunc, 'count_default': 100},
-            {'description': '7 罪狱试炼', 'func_name': self.zyslfunc, 'count_default': 900},
+            {'description': '4 探索困28单刷', 'func_name': self.tansuofunc,
+             'count_default': 240, 'retreat_default': 4, 'auto_grtp_default': True},
+            {'description': '5 契灵单刷', 'func_name': self.qilingfunc, 'count_default': 240},
+            # {'description': '6 新号自动主线剧情', 'func_name': self.aotoNewbiePlot_func, 'count_default': 'inf'},
+            {'description': '6 六道之门(净佛刹)', 'func_name': self.liudaofunc, 'count_default': 10},
+            {'description': '7 牌中幻境', 'func_name': self.pzhjfunc, 'count_default': 100},
+            {'description': '8 罪狱试炼', 'func_name': self.zyslfunc, 'count_default': 900},
         ]
         # 功能序号
         self.index = index
         self.cishu_max = cishu_max
         self.grtp_retreat_count = 4
+        self.k28_auto_grtp = True
         self.isRunning = False
         # 读取文件
         self.imgs = action.load_imgs(self.game_name)
@@ -1902,85 +1950,530 @@ class Worker(QObject):
         fsm.run('main', self.cishu_max)
 
     # ============================================================
-    # 探索模块
+    # 探索困28单刷（全入口自适应 + 困难校验 + BOSS优先 + 双向撞墙折返 + 场内多宝箱 + 可选满票自动清个人突破）
     # ============================================================
-    # 探索单刷（已接入功能列表）
+    @classmethod
+    def _k28_is_kunnan_selected(cls, screen):
+        """判断第二十八章详情页左侧「困难」按钮是否处于红色高亮选中态（选中 R-B ~97，未选中 ~9.5）。"""
+        if not isinstance(screen, np.ndarray) or screen.shape[:2] != (640, 1136):
+            return True
+        y0, y1, x0, x1 = cls.K28_KUNNAN_SLICE
+        patch = screen[y0:y1, x0:x1]
+        rb = float((patch[:, :, 0].astype(np.float32) - patch[:, :, 2].astype(np.float32)).mean())
+        return rb >= cls.K28_KUNNAN_RB_MIN
+
+    @classmethod
+    def _k28_map_brightness(cls, screen):
+        """返回困28副本左上角返回键区域平均亮度（正常 ~104，开箱获得奖励/未知弹窗暗色遮罩 ~26）。"""
+        if not isinstance(screen, np.ndarray) or screen.shape[:2] != (640, 1136):
+            return 255.0
+        y0, y1, x0, x1 = cls.K28_MAP_BRIGHTNESS_SLICE
+        return float(screen[y0:y1, x0:x1].mean())
+
+    @staticmethod
+    def _k28_pick_monster(pts_list):
+        """多只小怪同时命中时，优先从非贴边范围 [100, 1036] 选取最接近画面中心 x=568 的目标。"""
+        if not pts_list:
+            return None
+        safe = [p for p in pts_list if 100 <= p[0] <= 1036]
+        pool = safe if safe else pts_list
+        return min(pool, key=lambda p: abs(p[0] - 568))
+
     def tansuofunc(self):
-        self._tansuo_loop(self.TansuoMode.SINGLE)
-
-    class TansuoMode:
-        """探索模式配置"""
-        SINGLE = 0      # 单刷
-        DRIVER = 1      # 司机
-        FIGHTER = 2     # 打手
-
-    # 探索模式配置表
-    TANSUO_CONFIG = {
-        TansuoMode.SINGLE: {
-            'count_key': 'tansuo',          # 计次图标
-            'map_targets': ['kb', 'jian2', 'boss', 'jian', 'boss2', 'ts_baoxiang', 'hdjl'],
-            'menu_targets': ['tansuo', 'jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'c28', 'c5', 'c3', 'c4', 'c2', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'zd_tz', 'kb', 'zd_tz2', 'hdjl'],
-            'need_move': True,              # 需要随机移动
-            'max_refresh': 3000,
-        },
-        TansuoMode.DRIVER: {
-            'count_key': 'tansuo',
-            'map_targets': ['kb', 'jian2', 'boss', 'jian', 'boss2', 'ts_baoxiang', 'hdjl'],
-            'menu_targets': ['tansuo', 'jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'c28', 'c5', 'c3', 'c4', 'c2', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'zd_tz', 'kb', 'zd_tz2', 'hdjl'],
-            'need_move': True,
-            'max_refresh': 3000,
-        },
-        TansuoMode.FIGHTER: {
-            'count_key': 'tansuo',
-            'map_targets': ['ts_baoxiang', 'hdjl'],
-            'menu_targets': ['jujue', 'querenyuhun', 'ying', 'jiangli', 'jixu', 'ditu', 'ts_baoxiang', 'ts_hdjl', 'zd_qd', 'hdjl'],
-            'need_move': False,
-            'max_refresh': 3000,
-        },
-    }
-
-    def _tansuo_loop(self, mode):
-        """探索主循环（状态机版）：guding出现=地图界面，否则=菜单/结算界面"""
-        cfg = self.TANSUO_CONFIG[mode]
+        """探索困28单刷状态机：支持庭院/大地图/28章详情/副本内/战斗/结界突破任意界面启动，
+        自动校验28章与困难难度、BOSS优先打怪、走廊撞墙双向折返、连续拾取场内宝箱；
+        开启「满票清突破」时，检测到突破券 30/30 自动转战个人突破清至 0/30 后返回续刷困28。"""
+        auto_grtp_init = bool(getattr(self, 'k28_auto_grtp', True))
+        self.message_output(
+            f'探索困28单刷启动：目标 {self.cishu_max} 轮，满票自动清个人突破='
+            f'{"开启" if auto_grtp_init else "关闭"}'
+        )
         fsm = self._new_fsm()
-        fsm.cfg = cfg
-        fsm.refresh = 0
-        move_directions = [(600, 520), (600, 540), (600, 520), (650, 540),
-                           (700, 520), (750, 540), (800, 520), (800, 540)]
+        fsm.native_no_multiscale = True
+        fsm.roi_overrides = {
+            'zhunbei': (850, 400, 286, 240),
+            'jujue': (500, 200, 500, 360),
+            'notili': (250, 120, 640, 400),
+            'jixu': (450, 560, 260, 80),
+            'jiangli': (440, 380, 280, 200),
+        }
+        fsm.poll_distract_p = 0.0
+        fsm.distract_p = 0.01
+        fsm.distract = (0.4, 1.0)
+        fsm.gone_poll = 0.05
+        fsm.wait_gone = {
+            'k28_tingyuan_tansuo': 2.5,
+            'k28_chapter28': 2.0,
+            'k28_world_jjtp': 2.0,
+            'k28_tansuo_btn': 2.5,
+            'k28_boss': 2.5,
+            'k28_monster': 2.5,
+            'k28_chest': 2.0,
+            'pz_reward_popup': 1.5,
+            'lt_win': 1.2,
+            'ying': 1.2,
+            'lt_reward': 1.5,
+            'jiangli': 1.5,
+            'jixu': 1.5,
+            'lt_lose': 1.5,
+            'shibai': 1.5,
+            'zhunbei': 2.0,
+            'ld_xuanshang_popup': 1.2,
+            'jujue': 1.2,
+        }
+        fsm.wait_gone_interrupts = (
+            'notili', 'ld_xuanshang_popup', 'jujue',
+            'pz_reward_popup', 'lt_reward', 'jixu', 'k28_chest',
+        )
+        fsm.reuse_gone_map = {
+            'lt_win': {'lt_reward', 'jiangli', 'jixu'},
+            'ying': {'lt_reward', 'jiangli', 'jixu'},
+            'pz_reward_popup': {'k28_chest'},
+            'ld_xuanshang_popup': {
+                'pz_reward_popup', 'lt_reward', 'jixu', 'k28_chest',
+                'k28_boss', 'k28_monster', 'k28_tansuo_btn', 'k28_chapter28',
+            },
+        }
+        fsm.click_delay = {
+            'k28_tingyuan_tansuo': (0.5, 0.9),
+            'k28_chapter28': (0.35, 0.65),
+            'k28_tansuo_btn': (0.6, 1.0),
+            'k28_boss': (0.4, 0.7),
+            'k28_monster': (0.4, 0.7),
+            'k28_chest': (0.20, 0.38),
+            'pz_reward_popup': (0.12, 0.24),
+            'lt_win': (0.06, 0.14),
+            'ying': (0.06, 0.14),
+            'lt_reward': (0.10, 0.20),
+            'jiangli': (0.10, 0.20),
+            'jixu': (0.10, 0.20),
+            'lt_lose': (0.15, 0.30),
+            'shibai': (0.15, 0.30),
+            'zhunbei': (0.25, 0.50),
+            'ld_xuanshang_popup': (0.10, 0.20),
+            'jujue': (0.10, 0.20),
+        }
+        fsm._screen = None
+        fsm.walk_dir = 1              # +1 向右，-1 向左
+        fsm.walk_steps_in_dir = 0
+        fsm.empty_walks = 0
+        fsm.world_swipes = 0
+        fsm.consec_fails = 0
+        fsm.battle_fail_counted = False
+
+        def custom_click(f, name, pos, w=30, h=30, roi=None, verify=True, gone=None,
+                         timeout=1.0, retries=2):
+            f.slow_poll = False
+            xy = action.cheat(pos, w, h)
+            action.pop_verify_frame(f.worker.thread_id)
+            if verify:
+                if roi is None:
+                    rx = max(0, int(pos[0]) - w // 2 - 24)
+                    ry = max(0, int(pos[1]) - h // 2 - 24)
+                    roi = (rx, ry, w + 48, h + 48)
+                gw = (f._gone_want(gone[0], gone[1], f._screen.shape)
+                      if gone is not None and isinstance(f._screen, np.ndarray) else None)
+                ok = action.click_and_verify(
+                    xy, f.worker.thread_id, f._screen, roi=roi,
+                    timeout=timeout, retries=retries, poll=0.06, threshold=0.02,
+                    interrupt=lambda: not f.worker.isRunning,
+                    first_poll=0.02, gone_want=gw)
+                if not f.worker.isRunning:
+                    f.stop()
+                if not ok:
+                    return False
+            else:
+                action.touch(xy, f.worker.thread_id)
+            g_name, g_pts, g_w, g_h = gone if gone is not None else (name, None, 0, 0)
+            f.mark_clicked(g_name)
+            if f.after_click(g_name, g_pts, g_w, g_h, delay_key=name, default_delay=(0.12, 0.24)):
+                f.stop()
+            return True
+
+        def _is_grtp_panel_open(f, screen):
+            if not isinstance(screen, np.ndarray):
+                return False
+            ms_c = f._use_multiscale(screen)
+            for k in ('gr_tab_geren', 'lt_tab_liao'):
+                tpl = f._want_for(k, screen)
+                if tpl is not None and action.locate(screen, tpl, 0, multiscale=ms_c):
+                    return True
+            return False
+
+        def _close_grtp_panel(f):
+            """点击结界突破面板右上角红「X」关闭，确认退回探索大地图。"""
+            for _ in range(3):
+                if not f.worker.isRunning:
+                    f.stop()
+                xy = action.cheat(self.GRTP_CLOSE_BTN, 20, 20)
+                action.touch(xy, f.worker.thread_id)
+                deadline = time.time() + 1.5
+                first = True
+                while time.time() < deadline:
+                    if f.worker.sleep_fast(0.08 if first else 0.12):
+                        f.stop()
+                    first = False
+                    cur = action.screenshot(f.worker.thread_id)
+                    if isinstance(cur, np.ndarray) and not _is_grtp_panel_open(f, cur):
+                        f._screen = cur
+                        if f.worker.sleep_fast(0.25):
+                            f.stop()
+                        return True
+            return False
+
+        def _enter_grtp_from_world(f, screen):
+            """在探索大地图点击底栏「结界突破」进入结界突破面板。"""
+            jj_tpl = f._want_for('k28_world_jjtp', screen)
+            pts = (action.locate(screen, jj_tpl, 0, multiscale=f._use_multiscale(screen))
+                   if jj_tpl is not None else [])
+            if pts:
+                click_pos = (int(pts[0][0]), int(pts[0][1]) + self.K28_WORLD_JJTP_CLICK_Y_OFFSET)
+                gone_info = ('k28_world_jjtp', pts[0], jj_tpl[0].shape[1], jj_tpl[0].shape[0])
+            else:
+                click_pos = self.K28_WORLD_JJTP_FALLBACK_POS
+                gone_info = None
+            ok = custom_click(f, 'k28_world_jjtp', click_pos, w=36, h=36,
+                              roi=(195, 540, 120, 96), gone=gone_info, timeout=1.5)
+            if ok and f.worker.sleep_fast(0.25):
+                f.stop()
+            return ok
+
+        def _run_linked_grtp(f):
+            """运行联动个人突破清理全部突破券，清至 0/30（或运行中关闭开关）后关闭面板返回继续刷困28。"""
+            res = self._grtp_loop(float('inf'), return_on_zero=True)
+            if not f.worker.isRunning or res == 'user_stop':
+                f.stop()
+            if res in ('zero_tickets', 'user_disabled'):
+                if res == 'zero_tickets':
+                    f.worker.message_output('个人突破券已清完（0/30），关闭结界突破返回继续刷困28')
+                else:
+                    f.worker.message_output('检测到已关闭「满票清突破」开关，退出个人突破返回继续刷困28')
+                _close_grtp_panel(f)
+                f.world_swipes = 0
+                f.empty_walks = 0
+                f.goto('main')
+                return True
+            f.stop('个人突破联动异常中止，探索困28同步停止')
+
+        def _handle_settlement(f, name, pts, w, h, goto_main=False):
+            if name in ('lt_lose', 'shibai'):
+                if not f.battle_fail_counted:
+                    f.battle_fail_counted = True
+                    f.consec_fails += 1
+                    f.worker.message_output(
+                        f'探索困28战斗失败（连续 {f.consec_fails}/{self.K28_MAX_CONSEC_FAILS} 次）'
+                    )
+                if f.consec_fails >= self.K28_MAX_CONSEC_FAILS:
+                    action.alarm(2)
+                    f.stop(
+                        f'探索困28连续失败 {f.consec_fails} 次（已完成 {f.count} 轮），脚本停止'
+                    )
+                ok = custom_click(f, name, self.K28_BLANK_DISMISS_POS, w=140, h=24,
+                                  roi=(260, 120, 620, 480), gone=(name, pts, w, h))
+                if ok and goto_main:
+                    f.goto('main')
+                return True
+            if name in ('lt_win', 'ying'):
+                f.consec_fails = 0
+                f.battle_fail_counted = False
+                f.worker.message_output('探索困28战斗胜利，点击继续打开达摩')
+                custom_click(f, name, self.K28_BLANK_DISMISS_POS, w=140, h=24,
+                             roi=(260, 80, 660, 500), gone=(name, pts, w, h))
+                return True
+            if name in ('lt_reward', 'jiangli', 'jixu'):
+                f.consec_fails = 0
+                f.battle_fail_counted = False
+                f.worker.message_output('关闭探索困28战斗结算界面')
+                ok = custom_click(f, name, self.K28_BLANK_DISMISS_POS, w=140, h=24,
+                                  roi=(260, 140, 620, 480), gone=(name, pts, w, h))
+                if ok and goto_main:
+                    f.goto('main')
+                return True
+            return False
 
         def on_frame(f, screen):
-            # 地图判定：guding 出现 → 地图界面，否则菜单/结算界面
-            want = f.worker.imgs.get('guding')
-            return 'map' if want is not None and action.locate(screen, want, 0) else 'menu'
+            f._screen = screen
+            return None
 
-        def on_map_match(f, name, pts, h, w, score):
-            f.worker.message_output(f'点击{name}')
+        def on_main_match(f, name, pts, h, w, score):
+            # 1. 体力不足弹窗直接报警停机
+            if name == 'notili':
+                action.alarm(2)
+                f.stop(f'检测到体力不足弹窗（已完成 {f.count} 轮困28），脚本停止')
 
-        def on_map_no_match(f):
-            # 地图中未找到目标 → 随机移动
-            direction = random.choice(move_directions)
-            f.worker.message_output(f'移动至:{direction}')
-            action.touch(action.cheat(direction, 30, 30), f.worker.thread_id)
+            # 2. 协助悬赏封印弹窗：点击右上角关闭
+            if name == 'ld_xuanshang_popup':
+                close_pos = (min(1120, int(pts[0]) + 142), min(620, int(pts[1]) + 17))
+                f.worker.message_output(f'检测到协助悬赏封印：点击右上角关闭 {close_pos}')
+                txt_roi = (max(0, pts[0] - w // 2 - 15), max(0, pts[1] - h // 2 - 15), w + 30, h + 30)
+                custom_click(f, name, close_pos, w=24, h=24, roi=txt_roi, gone=(name, pts, w, h))
+                return True
+            if name == 'jujue':
+                f.worker.message_output('探索困28点击：拒绝悬赏')
+                return None
 
-        def on_menu_match(f, name, pts, h, w, score):
-            new_refresh = f.refresh + 1 if f.last_click == name else 0
-            # 计次
-            if cfg['count_key'] and name == cfg['count_key'] and new_refresh == 0:
-                f.count += 1
-                f.worker.message_output(f'探索次数：{f.count}/{f.worker.cishu_max}')
-            if new_refresh > cfg['max_refresh']:
-                f.stop('重复点击过多，退出')
-            f.refresh = new_refresh
-            f.worker.message_output(name)
+            # 3. 场内开箱「获得奖励」弹窗：优先级高于场内宝箱与地图锚点，点安全空白区关闭
+            if name == 'pz_reward_popup':
+                f.worker.message_output('关闭场内宝箱「获得奖励」弹窗')
+                pop_roi = (max(0, pts[0] - w // 2 - 20), max(0, pts[1] - h // 2 - 20), w + 40, h + 40)
+                custom_click(f, name, self.K28_BLANK_DISMISS_POS, w=140, h=24,
+                             roi=pop_roi, gone=(name, pts, w, h))
+                return True
 
-        fsm.add_state('map', targets=cfg['map_targets'], on_match=on_map_match,
-                      on_frame=on_frame, on_no_match=on_map_no_match,
-                      match_mode='order', delay=(0.5, 0.5),
-                      no_match_sleep=(0.3, 0.6), diag_timeout=120)
-        fsm.add_state('menu', targets=cfg['menu_targets'], on_match=on_menu_match,
-                      on_frame=on_frame, match_mode='order',
-                      delay=(0.15, 0.3), diag_timeout=120)
-        fsm.run('menu', self.cishu_max)
+            # 4. 战后胜利/达摩/失败结算界面
+            if _handle_settlement(f, name, pts, w, h, goto_main=False):
+                return True
+
+            # 5. 副本内高优先级目标：场内宝箱 > 首领出现等待 > BOSS > 普通小怪
+            if name == 'k28_chest':
+                f.empty_walks = 0
+                f.worker.message_output(f'拾取场内宝箱 {pts}')
+                custom_click(f, 'k28_chest', pts, w=34, h=34,
+                             roi=(60, 140, 1016, 420), gone=('k28_chest', pts, w, h), timeout=1.2)
+                return True
+
+            if name == 'k28_boss_banner':
+                f.empty_walks = 0
+                f.worker.message_output('首领出现，等待首领现身...')
+                if f.worker.sleep_fast(0.45):
+                    f.stop()
+                return True
+
+            if name == 'k28_boss':
+                f.empty_walks = 0
+                f.worker.message_output(f'发现首领面灵气，优先发起挑战 {pts}')
+                if custom_click(f, 'k28_boss', pts, w=34, h=34,
+                                gone=('k28_boss', pts, w, h), timeout=1.5):
+                    f.battle_fail_counted = False
+                    f.goto('battle')
+                return True
+
+            if name == 'k28_monster':
+                f.empty_walks = 0
+                mon_tpl = f._want_for('k28_monster', f._screen)
+                all_pts = (action.locate(f._screen, mon_tpl, 0, multiscale=f._use_multiscale(f._screen))
+                           if mon_tpl is not None else [])
+                target_pt = self._k28_pick_monster(all_pts) or pts
+                f.worker.message_output(f'挑战探索小怪 {target_pt}（视野内 {max(1, len(all_pts))} 只）')
+                if custom_click(f, 'k28_monster', target_pt, w=34, h=34,
+                                gone=('k28_monster', target_pt, w, h), timeout=1.5):
+                    f.battle_fail_counted = False
+                    f.goto('battle')
+                return True
+
+            # 6. 结界突破界面（由满票自动切入，或直接在突破界面启动）
+            if name in ('gr_tab_geren', 'lt_tab_liao'):
+                auto_grtp = bool(getattr(self, 'k28_auto_grtp', True))
+                if not auto_grtp:
+                    f.worker.message_output('当前处于结界突破界面且已关闭满票清突破，关闭返回探索大地图')
+                    _close_grtp_panel(f)
+                    return True
+                if (name == 'gr_tab_geren'
+                        and self._grtp_board_brightness(f._screen) >= self.GRTP_BOARD_BRIGHTNESS_MIN
+                        and self._read_grtp_tickets(f._screen, self.imgs) == 0):
+                    f.worker.message_output('突破券已为 0/30，关闭结界突破界面返回刷困28')
+                    _close_grtp_panel(f)
+                    return True
+                return _run_linked_grtp(f)
+
+            # 7. 第二十八章详情页「探索」按钮
+            if name == 'k28_tansuo_btn':
+                if f.count >= f.worker.cishu_max:
+                    action.alarm(2)
+                    f.stop(f'探索困28已达设定轮数上限（{f.count}/{f.worker.cishu_max}），脚本停止')
+
+                # 校验确为第二十八章，避免误进其他章节
+                ch28_tpl = f._want_for('k28_detail_ch28', f._screen)
+                if (ch28_tpl is not None
+                        and not action.locate(f._screen, ch28_tpl, 0,
+                                              multiscale=f._use_multiscale(f._screen))):
+                    f.worker.message_output('当前章节详情页非第二十八章，返回探索大地图重选')
+                    custom_click(f, 'k28_detail_back', self.K28_DETAIL_BACK_BTN, w=28, h=28,
+                                 roi=(0, 0, 320, 80), gone=('k28_tansuo_btn', pts, w, h), timeout=1.2)
+                    return True
+
+                tickets = self._read_grtp_tickets(f._screen, self.imgs, roi=self.K28_DETAIL_TICKET_ROI)
+                if (getattr(self, 'k28_auto_grtp', True)
+                        and tickets is not None and tickets >= self.K28_TICKET_FULL):
+                    f.worker.message_output(
+                        f'详情页检测到突破券已满（{tickets}/30），返回大地图前往结界突破清理'
+                    )
+                    custom_click(f, 'k28_detail_back', self.K28_DETAIL_BACK_BTN, w=28, h=28,
+                                 roi=(0, 0, 320, 80), gone=('k28_tansuo_btn', pts, w, h), timeout=1.2)
+                    return True
+
+                # 校验并自动切换至「困难」难度
+                if not self._k28_is_kunnan_selected(f._screen):
+                    f.worker.message_output('当前未选中「困难」难度，点击切换至「困难」')
+                    custom_click(f, 'k28_kunnan', self.K28_KUNNAN_BTN, w=60, h=24,
+                                 roi=(15, 260, 140, 70), timeout=1.0)
+                    return True
+
+                ticket_txt = f' | 突破券 {tickets}/30' if tickets is not None else ''
+                if custom_click(f, 'k28_tansuo_btn', pts, w=max(24, w - 20), h=max(24, h - 20),
+                                gone=('k28_tansuo_btn', pts, w, h), timeout=1.5):
+                    f.count += 1
+                    f.walk_dir = 1
+                    f.walk_steps_in_dir = 0
+                    f.empty_walks = 0
+                    f.world_swipes = 0
+                    f.battle_fail_counted = False
+                    f.worker.message_output(
+                        f'进入困28探索：第 {f.count}/{f.worker.cishu_max} 轮{ticket_txt}'
+                    )
+                else:
+                    f.worker.message_output('点击「探索」未生效，重试')
+                return True
+
+            # 8. 探索大地图右侧「第二十八章」
+            if name == 'k28_chapter28':
+                if f.count >= f.worker.cishu_max:
+                    action.alarm(2)
+                    f.stop(f'探索困28已达设定轮数上限（{f.count}/{f.worker.cishu_max}），脚本停止')
+
+                tickets = self._read_grtp_tickets(f._screen, self.imgs, roi=self.K28_WORLD_TICKET_ROI)
+                if (getattr(self, 'k28_auto_grtp', True)
+                        and tickets is not None and tickets >= self.K28_TICKET_FULL):
+                    f.worker.message_output(
+                        f'探索大地图检测到突破券已满（{tickets}/30），点击「结界突破」清理个人突破'
+                    )
+                    _enter_grtp_from_world(f, f._screen)
+                    return True
+
+                f.world_swipes = 0
+                ticket_txt = f'（突破券 {tickets}/30）' if tickets is not None else ''
+                f.worker.message_output(f'探索大地图点击：第二十八章{ticket_txt}')
+                custom_click(f, 'k28_chapter28', pts, w=max(24, w - 16), h=max(16, h - 6),
+                             gone=('k28_chapter28', pts, w, h), timeout=1.2)
+                return True
+
+            # 9. 探索大地图右侧栏在视野但「第二十八章」尚未滚出
+            if name == 'k28_world_zhuxian':
+                if f.count >= f.worker.cishu_max:
+                    action.alarm(2)
+                    f.stop(f'探索困28已达设定轮数上限（{f.count}/{f.worker.cishu_max}），脚本停止')
+
+                tickets = self._read_grtp_tickets(f._screen, self.imgs, roi=self.K28_WORLD_TICKET_ROI)
+                if (getattr(self, 'k28_auto_grtp', True)
+                        and tickets is not None and tickets >= self.K28_TICKET_FULL):
+                    f.worker.message_output(
+                        f'探索大地图检测到突破券已满（{tickets}/30），点击「结界突破」清理个人突破'
+                    )
+                    _enter_grtp_from_world(f, f._screen)
+                    return True
+
+                f.world_swipes += 1
+                if f.world_swipes % 5 == 0:
+                    f.worker.message_output('大地图未找到第二十八章，点击「主线」标签重置列表')
+                    action.touch(action.cheat(self.K28_WORLD_ZHUXIAN_POS, 24, 14), f.worker.thread_id)
+                else:
+                    f.worker.message_output(f'大地图右侧列表上滑寻找第二十八章（第 {f.world_swipes} 次）')
+                    action.swipe(self.K28_WORLD_SWIPE_POS, f.worker.thread_id, dy=200, duration=350)
+                if f.worker.sleep_fast(0.35):
+                    f.stop()
+                return True
+
+            # 10. 庭院「探索」灯笼
+            if name == 'k28_tingyuan_tansuo':
+                if f.count >= f.worker.cishu_max:
+                    action.alarm(2)
+                    f.stop(f'探索困28已达设定轮数上限（{f.count}/{f.worker.cishu_max}），脚本停止')
+                f.worker.message_output('庭院点击：探索灯笼')
+                return None
+
+            # 11. 未锁阵容时的战斗准备按钮
+            if name == 'zhunbei':
+                f.worker.message_output('探索困28点击：准备')
+                f.goto('battle')
+                return None
+
+            # 12. 困28副本内无目标（无宝箱/无BOSS/无小怪/无弹窗）→ 亮度守卫 + 双向撞墙折返巡逻
+            if name == 'k28_map_anchor':
+                bright = self._k28_map_brightness(f._screen)
+                if bright < self.K28_MAP_BRIGHTNESS_MIN:
+                    f.worker.message_output(
+                        f'检测到困28副本上方存在暗色弹窗遮罩（亮度 {bright:.0f}），点击空白处关闭'
+                    )
+                    action.touch(action.cheat(self.K28_BLANK_DISMISS_POS, 80, 20), f.worker.thread_id)
+                    if f.worker.sleep_fast(0.30):
+                        f.stop()
+                    return True
+
+                if f.empty_walks >= self.K28_MAX_EMPTY_WALKS:
+                    path = action.save_diag(f._screen, f.worker.game_name,
+                                            f.worker.thread_id, 'k28_empty_walks')
+                    action.alarm(2)
+                    f.stop(
+                        f'困28副本内连续巡逻 {f.empty_walks} 次未发现目标，现场图已保存 {path}，脚本停止'
+                    )
+
+                prev_scr = f._screen
+                walk_pos = self.K28_WALK_RIGHT_POS if f.walk_dir > 0 else self.K28_WALK_LEFT_POS
+                dir_txt = '右' if f.walk_dir > 0 else '左'
+                xy = action.cheat(walk_pos, 50, 18)
+                f.worker.message_output(f'副本内向{dir_txt}移动寻怪 {xy}')
+                action.touch(xy, f.worker.thread_id)
+                if f.worker.sleep_fast(0.45):
+                    f.stop()
+                after_scr = action.screenshot(f.worker.thread_id)
+                f.empty_walks += 1
+                f.walk_steps_in_dir += 1
+                hit_wall = (isinstance(after_scr, np.ndarray)
+                            and action.frame_diff(prev_scr, after_scr, roi=self.K28_CORRIDOR_ROI)
+                            < self.K28_WALK_WALL_DIFF)
+                if hit_wall or f.walk_steps_in_dir >= self.K28_WALK_STEPS_PER_DIR:
+                    f.walk_dir *= -1
+                    f.walk_steps_in_dir = 0
+                    new_dir_txt = '右' if f.walk_dir > 0 else '左'
+                    reason = '走廊尽头' if hit_wall else '步数达上限'
+                    f.worker.message_output(f'到达{reason}，调头向{new_dir_txt}继续寻怪')
+                return True
+
+            return None
+
+        def on_battle_match(f, name, pts, h, w, score):
+            if name == 'notili':
+                action.alarm(2)
+                f.stop(f'检测到体力不足弹窗（已完成 {f.count} 轮困28），脚本停止')
+            if name == 'ld_xuanshang_popup':
+                close_pos = (min(1120, int(pts[0]) + 142), min(620, int(pts[1]) + 17))
+                f.worker.message_output(f'战斗中检测到协助悬赏封印：点击右上角关闭 {close_pos}')
+                txt_roi = (max(0, pts[0] - w // 2 - 15), max(0, pts[1] - h // 2 - 15), w + 30, h + 30)
+                custom_click(f, name, close_pos, w=24, h=24, roi=txt_roi, gone=(name, pts, w, h))
+                return True
+            if name == 'jujue':
+                f.worker.message_output('战斗中点击：拒绝悬赏')
+                return None
+            if name == 'zhunbei':
+                f.worker.message_output('探索困28战斗点击：准备')
+                return None
+            if _handle_settlement(f, name, pts, w, h, goto_main=True):
+                return True
+            if name == 'k28_map_anchor':
+                # 已返回副本走廊 → 交回 main 状态处理下一目标或宝箱
+                f.goto('main')
+                return True
+            return None
+
+        fsm.add_state(
+            'main', targets=self.K28_MAIN_TARGETS,
+            on_match=on_main_match, on_frame=on_frame,
+            match_mode='order', delay=(0.12, 0.25),
+            no_match_sleep=(0.12, 0.24),
+            verify=True, verify_poll=0.06, verify_first_poll=0.02,
+            verify_timeout=1.0, verify_retries=2, verify_threshold=0.02,
+            diag_timeout=60,
+        )
+        fsm.add_state(
+            'battle', targets=self.K28_BATTLE_TARGETS,
+            on_match=on_battle_match, on_frame=on_frame,
+            match_mode='order', delay=(0.10, 0.20),
+            no_match_sleep=(0.18, 0.30),
+            verify=True, verify_poll=0.06, verify_first_poll=0.02,
+            verify_timeout=1.0, verify_retries=2, verify_threshold=0.02,
+            diag_timeout=120,
+        )
+        fsm.run('main', float('inf'))
 
     # ------------------------------------------------------------
     # 牌中幻境（40格六边形棋盘解析 + BFS 最短路径探索 + 自动爬层）
@@ -2802,8 +3295,8 @@ class Worker(QObject):
         return cells
 
     @classmethod
-    def _read_grtp_tickets(cls, screen, imgs):
-        """读取个人突破右上角「X/30」剩余突破券数量（0..30），无法可靠识别时返回 None。"""
+    def _read_grtp_tickets(cls, screen, imgs, roi=None):
+        """读取顶栏「X/30」剩余突破券数量（0..30），支持个人突破/探索大地图/28章详情页，无法可靠识别时返回 None。"""
         if not isinstance(screen, np.ndarray) or screen.shape[:2] != (640, 1136):
             return None
         tpl = imgs.get('pz_digits')
@@ -2816,7 +3309,7 @@ class Worker(QObject):
         if strip.shape[0] < ch or strip.shape[1] < cw * 10:
             return None
 
-        rx, ry, rw, rh = cls.GRTP_TICKET_ROI
+        rx, ry, rw, rh = roi if roi is not None else cls.GRTP_TICKET_ROI
         roi_gray = cv2.cvtColor(screen[ry:ry + rh, rx:rx + rw], cv2.COLOR_RGB2GRAY)
         bw = (roi_gray > 140).astype(np.uint8) * 255
         n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(bw)
@@ -2866,10 +3359,20 @@ class Worker(QObject):
 
     def grtpfunc(self):
         """个人突破自动脚本：九宫格顺序攻破，场剩 1 个未突破时退战设定次数再攻破。"""
+        self._grtp_loop(self.cishu_max, return_on_zero=False)
+
+    def _grtp_loop(self, max_wins, return_on_zero=False):
+        """个人突破核心循环：return_on_zero=True 时供困28满票联动复用，清至 0/30 返回 'zero_tickets'。"""
         target_retreats = max(0, int(getattr(self, 'grtp_retreat_count', 4)))
-        self.message_output(
-            f'个人突破启动：目标攻破 {self.cishu_max} 次，末个结界退战 {target_retreats} 次'
-        )
+        if return_on_zero:
+            self.message_output(
+                f'个人突破联动启动：清理全部突破券至 0/30，末个结界退战 {target_retreats} 次'
+            )
+        else:
+            self.message_output(
+                f'个人突破启动：目标攻破 {max_wins} 次，末个结界退战 {target_retreats} 次'
+            )
+        exit_reason = ['stopped']
         fsm = self._new_fsm()
         fsm.native_no_multiscale = True
         fsm.roi_overrides = {
@@ -3002,14 +3505,18 @@ class Worker(QObject):
                 if was_last:
                     f.failed_cells.clear()
                 tag = '（末个结界已攻破，等待刷新新一轮）' if was_last else ''
-                f.worker.message_output(f'个人突破胜利：{f.count}/{f.worker.cishu_max}{tag}')
+                if return_on_zero:
+                    f.worker.message_output(f'个人突破胜利：累计攻破 {f.count} 次{tag}')
+                else:
+                    f.worker.message_output(f'个人突破胜利：{f.count}/{max_wins}{tag}')
 
         def _click_jg(f, pts, h, w):
-            """点击「进攻」按钮并确认离开九宫格界面；连续 2 次未进战则判定无突破券停机。"""
-            if f.count >= f.worker.cishu_max:
+            """点击「进攻」按钮并确认离开九宫格界面；连续 2 次未进战则判定无突破券停机或返回。"""
+            if f.count >= max_wins:
                 action.touch(action.cheat(self.GRTP_BLANK_DISMISS_POS, 40, 20), f.worker.thread_id)
                 action.alarm(2)
-                f.stop(f'个人突破已达设定攻破次数上限（{f.count}/{f.worker.cishu_max}），脚本停止')
+                exit_reason[0] = 'max_wins'
+                f.stop(f'个人突破已达设定攻破次数上限（{f.count}/{max_wins}），脚本停止')
             xy = action.cheat(pts, w, max(10, h - 10))
             f.worker.message_output(f'点击进攻 {xy}')
             action.touch(xy, f.worker.thread_id)
@@ -3055,7 +3562,13 @@ class Worker(QObject):
                     f.stop()
             f.consec_no_enter += 1
             if f.consec_no_enter >= 2:
+                if return_on_zero:
+                    exit_reason[0] = 'zero_tickets'
+                    f.stop(
+                        f'连续 2 次点击进攻未进战（判定突破券已清完，本次共攻破 {f.count} 次）'
+                    )
                 action.alarm(2)
+                exit_reason[0] = 'zero_tickets'
                 f.stop(
                     f'连续 2 次点击进攻未能进入战斗（可能突破券不足 0/30，本次已攻破 {f.count} 次），脚本停止'
                 )
@@ -3259,15 +3772,24 @@ class Worker(QObject):
                 f.round_won = False
                 f.battle_retreat_counted = False
 
-                if f.count >= f.worker.cishu_max:
+                if return_on_zero and not getattr(self, 'k28_auto_grtp', True):
+                    exit_reason[0] = 'user_disabled'
+                    f.stop(f'满票清突破开关已关闭（本次已攻破 {f.count} 次），提前结束个人突破联动')
+
+                if f.count >= max_wins:
                     action.alarm(2)
-                    f.stop(f'个人突破已达设定攻破次数上限（{f.count}/{f.worker.cishu_max}），脚本停止')
+                    exit_reason[0] = 'max_wins'
+                    f.stop(f'个人突破已达设定攻破次数上限（{f.count}/{max_wins}），脚本停止')
 
                 tickets = self._read_grtp_tickets(f._screen, f.worker.imgs)
                 if tickets is not None:
                     f.last_tickets = tickets
                     if tickets == 0:
+                        if return_on_zero:
+                            exit_reason[0] = 'zero_tickets'
+                            f.stop(f'个人突破券已清完（0/30，本次共攻破 {f.count} 次）')
                         action.alarm(2)
+                        exit_reason[0] = 'zero_tickets'
                         f.stop(f'个人突破券已耗尽（0/30，本次已攻破 {f.count} 次），脚本停止')
 
                 cells = self._parse_grtp_board(f._screen, f.worker.imgs)
@@ -3288,6 +3810,7 @@ class Worker(QObject):
                     path = action.save_diag(f._screen, f.worker.game_name,
                                             f.worker.thread_id, 'grtp_all_broken')
                     action.alarm(2)
+                    exit_reason[0] = 'error'
                     f.stop(f'九宫格持续未检测到未突破结界，现场图已保存 {path}，脚本停止')
 
                 f.zero_unbroken_hits = 0
@@ -3307,6 +3830,7 @@ class Worker(QObject):
                         path = action.save_diag(f._screen, f.worker.game_name,
                                                 f.worker.thread_id, 'grtp_all_failed')
                         action.alarm(2)
+                        exit_reason[0] = 'error'
                         f.stop(
                             f'当前剩余 {n_unbroken} 个未突破结界均已战败（已攻破 {f.count} 次），'
                             f'现场图已保存 {path}，脚本停止'
@@ -3320,6 +3844,7 @@ class Worker(QObject):
                         path = action.save_diag(f._screen, f.worker.game_name,
                                                 f.worker.thread_id, 'grtp_last_failed')
                         action.alarm(2)
+                        exit_reason[0] = 'error'
                         f.stop(
                             f'最后 1 个未突破结界（{last_rc[0] + 1}行{last_rc[1] + 1}列）攻破失败，'
                             f'现场图已保存 {path}，脚本停止'
@@ -3386,6 +3911,9 @@ class Worker(QObject):
 
             # 11. 处于「阴阳寮」突破页时自动切换至「个人」标签页
             if name == 'lt_tab_liao':
+                if return_on_zero and not getattr(self, 'k28_auto_grtp', True):
+                    exit_reason[0] = 'user_disabled'
+                    f.stop('满票清突破开关已关闭，提前结束个人突破联动')
                 f.worker.message_output('当前处于「阴阳寮」突破页，自动切换至「个人」标签页')
                 custom_click(f, 'lt_tab_liao', self.GRTP_TAB_GEREN_POS, w=26, h=46,
                              roi=(1055, 210, 75, 230), gone=('lt_tab_liao', pts, w, h))
@@ -3413,4 +3941,7 @@ class Worker(QObject):
             verify_timeout=1.5, verify_retries=0, verify_threshold=0.025,
             diag_timeout=180,
         )
-        fsm.run('main', self.cishu_max)
+        fsm.run('main', max_wins)
+        if not self.isRunning:
+            return 'user_stop'
+        return exit_reason[0]

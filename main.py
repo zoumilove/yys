@@ -193,13 +193,38 @@ QFrame#panel_count {
     border: 1px solid #222536;
     border-radius: 9px;
 }
-QLabel#label, QLabel#label_retreat {
+QLabel#label, QLabel#label_retreat, QLabel#label_k28_grtp {
     color: #b4b9ce;
     font-size: 12px;
     font-weight: 600;
 }
-QWidget#panel_retreat {
+QWidget#panel_retreat, QWidget#panel_k28_grtp {
     background: transparent;
+}
+QPushButton#btn_k28_auto_grtp {
+    background-color: #1b1e2b;
+    color: #8f95ac;
+    border: 1px solid #2a2e42;
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 22px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#btn_k28_auto_grtp:hover {
+    background-color: #262a3d;
+    color: #e4e7f2;
+    border-color: #3f4562;
+}
+QPushButton#btn_k28_auto_grtp:checked {
+    background-color: rgba(74, 222, 128, 0.14);
+    color: #4ade80;
+    border: 1px solid rgba(74, 222, 128, 0.48);
+}
+QPushButton#btn_k28_auto_grtp:checked:hover {
+    background-color: rgba(74, 222, 128, 0.22);
+    color: #86efac;
+    border: 1px solid rgba(74, 222, 128, 0.68);
 }
 QLabel#label_preset_hint {
     color: #6d7288;
@@ -635,6 +660,14 @@ class MainWindow(QMainWindow):
                 if btn is not None:
                     btn.clicked.connect(partial(self._set_count_preset, i, val))
 
+            # 困28满票自动清结界突破开关（默认隐藏，选中探索困28时显示）
+            if hasattr(page, 'panel_k28_grtp'):
+                page.panel_k28_grtp.setVisible(False)
+            if hasattr(page, 'btn_k28_auto_grtp'):
+                page.btn_k28_auto_grtp.toggled.connect(
+                    partial(self._on_k28_auto_grtp_toggled, i)
+                )
+
             # 个人突破末个退次设置（默认隐藏，选中支持该项的模式时显示）
             if hasattr(page, 'panel_retreat'):
                 page.panel_retreat.setVisible(False)
@@ -676,6 +709,35 @@ class MainWindow(QMainWindow):
         page = self.tab[thread_id]
         if hasattr(page, 'lineEdit_retreat'):
             page.lineEdit_retreat.setText(value)
+
+    def _on_k28_auto_grtp_toggled(self, thread_id, checked):
+        page = self.tab[thread_id]
+        btn = getattr(page, 'btn_k28_auto_grtp', None)
+        if btn is not None:
+            btn.setText('● 开启 · 自动清突破' if checked else '○ 关闭 · 仅刷困28')
+        index = page.listWidget.currentRow()
+        if 0 <= index < len(self.workers[thread_id].func):
+            task_cfg = self.workers[thread_id].func[index]
+            if 'auto_grtp_default' in task_cfg and 'retreat_default' in task_cfg:
+                if hasattr(page, 'panel_retreat'):
+                    page.panel_retreat.setVisible(bool(checked))
+                if checked and hasattr(page, 'lineEdit_retreat') and not page.lineEdit_retreat.text().strip():
+                    page.lineEdit_retreat.setText(str(task_cfg['retreat_default']))
+        if self.isRunning[thread_id] and hasattr(self.workers[thread_id], 'k28_auto_grtp'):
+            run_idx = self.workers[thread_id].index
+            run_cfg = (self.workers[thread_id].func[run_idx]
+                       if run_idx is not None and 0 <= run_idx < len(self.workers[thread_id].func) else {})
+            if 'auto_grtp_default' in run_cfg:
+                self.workers[thread_id].k28_auto_grtp = bool(checked)
+                if checked and hasattr(page, 'lineEdit_retreat'):
+                    try:
+                        rv = int(page.lineEdit_retreat.text().strip())
+                        if 0 <= rv <= 99:
+                            self.workers[thread_id].grtp_retreat_count = rv
+                    except ValueError:
+                        pass
+                state_txt = '开启（满 30/30 自动清个人突破）' if checked else '关闭（仅刷困28）'
+                self.append_log(thread_id, f'满票清突破开关已切换：{state_txt}')
 
     def _refresh_tab_title(self, thread_id):
         dev = action.devices_tab[thread_id] if thread_id < len(action.devices_tab) else None
@@ -944,10 +1006,20 @@ class MainWindow(QMainWindow):
         if 0 <= index < len(self.workers[thread_id].func):
             task_cfg = self.workers[thread_id].func[index]
             lineEdit.setText(str(task_cfg['count_default']))
+            has_auto_grtp = 'auto_grtp_default' in task_cfg
             has_retreat = 'retreat_default' in task_cfg
+            auto_grtp_on = True
+            if hasattr(page, 'panel_k28_grtp'):
+                page.panel_k28_grtp.setVisible(has_auto_grtp)
+            if has_auto_grtp and hasattr(page, 'btn_k28_auto_grtp'):
+                auto_grtp_on = page.btn_k28_auto_grtp.isChecked()
+                page.btn_k28_auto_grtp.setText(
+                    '● 开启 · 自动清突破' if auto_grtp_on else '○ 关闭 · 仅刷困28'
+                )
+            show_retreat = has_retreat and (not has_auto_grtp or auto_grtp_on)
             if hasattr(page, 'panel_retreat'):
-                page.panel_retreat.setVisible(has_retreat)
-            if has_retreat and hasattr(page, 'lineEdit_retreat') and not page.lineEdit_retreat.text().strip():
+                page.panel_retreat.setVisible(show_retreat)
+            if show_retreat and hasattr(page, 'lineEdit_retreat') and not page.lineEdit_retreat.text().strip():
                 page.lineEdit_retreat.setText(str(task_cfg['retreat_default']))
 
     # 自动显示最新日志
@@ -996,11 +1068,16 @@ class MainWindow(QMainWindow):
             else:
                 cishu_max = float('inf')
 
-            # 个人突破末个结界退战次数校验
+            # 困28满票清突破开关 & 个人突破末个结界退战次数校验
             task_cfg = self.workers[thread_id].func[index] if 0 <= index < len(self.workers[thread_id].func) else {}
+            page = self.tab[thread_id]
+            has_auto_grtp = 'auto_grtp_default' in task_cfg
+            auto_grtp = None
+            if has_auto_grtp:
+                auto_grtp = (page.btn_k28_auto_grtp.isChecked()
+                             if hasattr(page, 'btn_k28_auto_grtp') else bool(task_cfg['auto_grtp_default']))
             retreat_cnt = None
-            if 'retreat_default' in task_cfg:
-                page = self.tab[thread_id]
+            if 'retreat_default' in task_cfg and (not has_auto_grtp or auto_grtp):
                 raw_ret = (page.lineEdit_retreat.text().strip()
                            if hasattr(page, 'lineEdit_retreat') else str(task_cfg['retreat_default']))
                 try:
@@ -1023,6 +1100,8 @@ class MainWindow(QMainWindow):
                 self.workers[thread_id] = game.Worker(thread_id)
                 self.workers[thread_id].index = index
                 self.workers[thread_id].cishu_max = cishu_max
+                if auto_grtp is not None:
+                    self.workers[thread_id].k28_auto_grtp = auto_grtp
                 if retreat_cnt is not None:
                     self.workers[thread_id].grtp_retreat_count = retreat_cnt
                 # 初始化线程任务

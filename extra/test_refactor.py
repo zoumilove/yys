@@ -278,67 +278,20 @@ def main():
     worker = Worker(0)
     descs = [f['description'] for f in worker.func]
     assert descs == ['0 屏幕截图并保存', '1 寮突', '2 个人突破', '3 御魂/御灵/活动爬塔',
-                     '4 契灵单刷', '5 六道之门(净佛刹)', '6 牌中幻境', '7 罪狱试炼'], descs
+                     '4 探索困28单刷', '5 契灵单刷', '6 六道之门(净佛刹)', '7 牌中幻境', '8 罪狱试炼'], descs
+    assert worker.func[4]['retreat_default'] == 4 and worker.func[4]['auto_grtp_default'] is True
+    assert not hasattr(Worker, 'TansuoMode') and not hasattr(Worker, '_tansuo_loop')
     got = []
     worker.finished.connect(lambda tid: got.append(tid))
     worker.run()  # index=None → 报错但 finished 仍发出
     assert got == [0], 'finished 信号未发出'
     ok('Worker 构造 / func 列表 / finished 信号防护')
 
-    # 测试K：探索单刷主循环（地图点击+点击生效画面切换）
-    tplG2 = rng.integers(0, 255, (40, 40, 3), dtype=np.uint8)
-    tplKB = rng.integers(0, 255, (50, 80, 3), dtype=np.uint8)
-    frame_map = rng.integers(0, 255, (700, 1136, 3), dtype=np.uint8)
-    frame_map[100:140, 100:140] = tplG2
-    frame_map[300:350, 400:480] = tplKB
-    frame_clicked = frame_map.copy()
-    frame_clicked[300:350, 400:480] = rng.integers(0, 255, (50, 80, 3), dtype=np.uint8)
-
-    wk = Worker(0)
-    wk.cishu_max = 3
-    wk.isRunning = True
-    wk.imgs = {'guding': [tplG2, 0.95, 'guding', None], 'kb': [tplKB, 0.95, 'kb', None]}
-    kmsgs = []
-    wk.message_output = lambda m: kmsgs.append(m)
-
-    kstate = {'frame': frame_map, 'cool': 0}
-
-    def k_shot(tid):
-        if kstate['frame'] is frame_clicked:
-            kstate['cool'] += 1
-            if kstate['cool'] > 4:  # 几帧后小怪重新出现
-                kstate['frame'] = frame_map
-        return kstate['frame'].copy()
-
-    def k_touch(pos, tid):
-        if kstate['frame'] is frame_map:
-            kstate['frame'] = frame_clicked
-            kstate['cool'] = 0
-
-    action.screenshot = k_shot
-    action.touch = k_touch
-    threading.Timer(3, lambda: setattr(wk, 'isRunning', False)).start()
-    wk._tansuo_loop(Worker.TansuoMode.SINGLE)
-    kb_clicks = [m for m in kmsgs if m.startswith('点击kb')]
-    assert kb_clicks, f'地图目标未被点击: {kmsgs[:10]}'
-    assert not any('错误' in m for m in kmsgs), [m for m in kmsgs if '错误' in m]
-    ok(f'探索主循环地图点击（kb ×{len(kb_clicks)}）')
-
-    # 测试L：探索地图无目标时随机移动
-    w2 = Worker(0)
-    w2.cishu_max = float('inf')
-    w2.isRunning = True
-    frame_empty = rng.integers(0, 255, (700, 1136, 3), dtype=np.uint8)
-    frame_empty[100:140, 100:140] = tplG2
-    w2.imgs = {'guding': [tplG2, 0.95, 'guding', None], 'kb': [tplKB, 0.95, 'kb', None]}
-    lmsgs = []
-    w2.message_output = lambda m: lmsgs.append(m)
-    action.screenshot = lambda tid: frame_empty.copy()
-    threading.Timer(1.5, lambda: setattr(w2, 'isRunning', False)).start()
-    w2._tansuo_loop(Worker.TansuoMode.SINGLE)
-    moves = [m for m in lmsgs if m.startswith('移动至')]
-    assert moves, f'随机移动未触发: {lmsgs[:10]}'
-    ok(f'探索随机移动（{len(moves)} 次）')
+    # 测试K：困28辅助方法校验（贴边过滤居中优选、困难红度、亮度守卫）
+    assert Worker._k28_pick_monster([[40, 260], [520, 260], [1080, 260]]) == [520, 260]
+    assert Worker._k28_pick_monster([[40, 260], [1090, 260]]) == [1090, 260]
+    assert Worker._k28_pick_monster([]) is None
+    ok('困28 小怪居中优选辅助函数校验')
 
     # 测试M：六道之门（净佛刹）19张原图路由与多目标定位校验
     ld_dir = os.path.join(ROOT, 'yys', 'ldpng')
@@ -2764,6 +2717,357 @@ def main():
     finally:
         action.devices_tab = sv_dev_none
     ok('纯模拟器 ADB 模式与端口去重/排序/窗口名校验')
+
+    # ---- 探索困28单刷（37 张原图全量路由 + 双位置突破券 OCR + 完整闭环 + 满票自动清个人突破联动） ----
+    k28_dir = os.path.join(ROOT, 'yys', 'k28')
+    gr_dir_k28 = os.path.join(ROOT, 'yys', 'grtp')
+    if os.path.isdir(k28_dir):
+        k28_imgs = action.load_imgs('yys')
+        k28_files = sorted(fn for fn in os.listdir(k28_dir) if fn.endswith('.png'))
+        assert len(k28_files) == 37, f'k28 截图数变化: {len(k28_files)}'
+        k28_frames = [
+            cv2.cvtColor(cv2.imread(os.path.join(k28_dir, fn)), cv2.COLOR_BGR2RGB)
+            for fn in k28_files
+        ]
+
+        # 1. 37 张原图全量首个命中路由校验
+        k28_wants = [(n, k28_imgs[n]) for n in Worker.K28_MAIN_TARGETS if n in k28_imgs]
+        expected_k28 = {
+            0: 'k28_tingyuan_tansuo',
+            1: 'k28_chapter28',
+            2: 'k28_tansuo_btn',
+            3: 'k28_monster',
+            4: 'lt_reward',
+            5: 'k28_monster',
+            6: 'lt_win',
+            7: 'lt_reward',
+            8: 'k28_monster',
+            9: 'k28_monster',
+            10: 'lt_win',
+            11: 'k28_boss',          # BOSS 与小怪同屏时必须优先命中 BOSS
+            12: 'lt_win',
+            13: 'lt_reward',
+            14: 'k28_chest',
+            15: 'pz_reward_popup',   # 暗色遮罩下必须优先命中获得奖励而非底层地图
+            16: 'pz_reward_popup',
+            17: 'k28_chapter28',
+            18: 'k28_tansuo_btn',
+            19: 'k28_monster',
+            20: 'k28_monster',
+            21: 'k28_monster',
+            22: 'k28_monster',
+            23: 'k28_boss',          # BOSS 与 4 只小怪同屏仍优先 BOSS
+            24: 'k28_tansuo_btn',
+            25: 'k28_monster',
+            26: 'k28_map_anchor',    # 走廊右尽头无怪 → 触发双向巡逻
+            27: 'k28_monster',
+            28: 'k28_boss_banner',   # 首领出现横幅 → 短等不乱走
+            29: 'k28_boss',
+            30: 'k28_chest',
+            31: 'pz_reward_popup',
+            32: 'k28_chest',
+            33: 'pz_reward_popup',
+            34: 'k28_chest',
+            35: 'k28_chapter28',     # 侧栏滑入偏移态仍准确命中第二十八章
+            36: 'k28_tansuo_btn',
+        }
+        for idx, exp in expected_k28.items():
+            hit = action.locate_ordered(k28_frames[idx], k28_wants, multiscale=False)
+            assert hit is not None and hit[0] == exp, (
+                f'k28 帧 {idx} ({k28_files[idx]}) 期望 {exp}，实际 {hit[0] if hit else None}'
+            )
+        ok('困28 37 张原生实战截图全量优先级路由校验')
+
+        # 2. 困难判定、暗色遮罩亮度、大地图/详情页双位置突破券 OCR（含合成 30/30）
+        for idx in (2, 18, 24, 36):
+            assert Worker._k28_is_kunnan_selected(k28_frames[idx]) is True, f'帧{idx}应为困难选中'
+        non_kn = k28_frames[2].copy()
+        non_kn[275:315, 20:130] = non_kn[200:240, 20:130]  # 复制未选中的「普通」样式覆盖「困难」
+        assert Worker._k28_is_kunnan_selected(non_kn) is False, '未选中困难应返回 False'
+
+        assert Worker._k28_map_brightness(k28_frames[26]) > 95.0
+        assert Worker._k28_map_brightness(k28_frames[15]) < 35.0
+
+        assert Worker._read_grtp_tickets(k28_frames[1], k28_imgs, roi=Worker.K28_WORLD_TICKET_ROI) == 2
+        assert Worker._read_grtp_tickets(k28_frames[17], k28_imgs, roi=Worker.K28_WORLD_TICKET_ROI) == 3
+        assert Worker._read_grtp_tickets(k28_frames[35], k28_imgs, roi=Worker.K28_WORLD_TICKET_ROI) == 5
+        assert Worker._read_grtp_tickets(k28_frames[2], k28_imgs, roi=Worker.K28_DETAIL_TICKET_ROI) == 2
+        assert Worker._read_grtp_tickets(k28_frames[18], k28_imgs, roi=Worker.K28_DETAIL_TICKET_ROI) == 3
+        assert Worker._read_grtp_tickets(k28_frames[36], k28_imgs, roi=Worker.K28_DETAIL_TICKET_ROI) == 5
+
+        world_30 = k28_frames[17].copy()
+        world_30[18:36, 665:689] = world_30[18:36, 699:723]
+        assert Worker._read_grtp_tickets(world_30, k28_imgs, roi=Worker.K28_WORLD_TICKET_ROI) == 30
+
+        detail_30 = k28_frames[18].copy()
+        detail_30[16:34, 822:846] = detail_30[16:34, 856:880]
+        assert Worker._read_grtp_tickets(detail_30, k28_imgs, roi=Worker.K28_DETAIL_TICKET_ROI) == 30
+        ok('困28 困难红度校验、遮罩亮度守卫与大地图/详情页双位置突破券 OCR（含 30/30）')
+
+        # 3. 困28完整单轮回放（庭院 → 大地图 → 非困难切困难 → 探索count=1 → 小怪进战+结算 → 右尽头撞墙折返向左 → 首领出现等待 → BOSS优先 → 双宝箱+获得奖励 → 退回大地图达上限停机）
+        seq_frames = [
+            k28_frames[0],   # 0: 庭院探索灯笼
+            k28_frames[1],   # 1: 探索大地图（2/30）→ 点第二十八章
+            non_kn,          # 2: 详情页未选困难 → 自动切困难
+            k28_frames[2],   # 3: 详情页困难已选 → 点探索（count=1）
+            k28_frames[3],   # 4: 副本小怪 → 进战
+            k28_frames[6],   # 5: 胜利 → 点空白
+            k28_frames[7],   # 6: 达摩奖励 → 点空白回 main
+            k28_frames[26],  # 7: 走廊右尽头无怪（第1次向右撞墙，背景无变化→自动调头向左）
+            k28_frames[26],  # 8: 向左迈步 → 切到帧 27
+            k28_frames[27],  # 9: 发现左侧遗漏小怪 → 进战
+            k28_frames[13],  # 10: 达摩奖励 → 回 main
+            k28_frames[28],  # 11: 首领出现横幅 → 原地短等
+            k28_frames[11],  # 12: 首领+小怪同屏 → 优先打 BOSS
+            k28_frames[12],  # 13: 胜利
+            k28_frames[13],  # 14: 达摩奖励 → 回 main
+            k28_frames[30],  # 15: 场内宝箱 #1
+            k28_frames[31],  # 16: 获得奖励弹窗 #1
+            k28_frames[34],  # 17: 场内宝箱 #2
+            k28_frames[33],  # 18: 获得奖励弹窗 #2
+            k28_frames[17],  # 19: 退回大地图（count=1 == cishu_max=1 → 报警停机）
+        ]
+        k1_st = {'idx': 0, 'touches': [], 'cavs': [], 'alarms': [], 'logs': [], 'banner_seen': 0}
+
+        def k1_shot(tid):
+            i = min(k1_st['idx'], len(seq_frames) - 1)
+            if i == 11:
+                k1_st['banner_seen'] += 1
+                if k1_st['banner_seen'] >= 2:
+                    k1_st['idx'] = 12
+                    i = 12
+            return seq_frames[i].copy()
+
+        def k1_touch(pos, tid):
+            i = k1_st['idx']
+            k1_st['touches'].append((i, list(pos)))
+            if i == 7:
+                # 首次向右撞墙：不切换画面（令 after_scr 与 prev_scr 帧差为 0 触发撞墙调头），推到 idx=8
+                k1_st['idx'] = 8
+            elif i == 8:
+                # 第二次向左移动：露出左侧小怪（帧 27）
+                k1_st['idx'] = 9
+
+        def k1_cav(pos, tid, ref, roi=None, **kw):
+            i = k1_st['idx']
+            k1_st['cavs'].append((i, list(pos)))
+            if i < len(seq_frames) - 1:
+                k1_st['idx'] = i + 1
+            return True
+
+        w_k1 = Worker(0)
+        w_k1.cishu_max = 1
+        w_k1.k28_auto_grtp = True
+        w_k1.isRunning = True
+        w_k1.imgs = k28_imgs
+        w_k1.message_output = lambda m: k1_st['logs'].append(m)
+        w_k1.sleep_fast = lambda t=0: not w_k1.isRunning
+        sv_k1 = (action.screenshot, action.touch, action.click_and_verify, action.alarm)
+        action.screenshot = k1_shot
+        action.touch = k1_touch
+        action.click_and_verify = k1_cav
+        action.alarm = lambda n=1: k1_st['alarms'].append(n)
+        try:
+            w_k1.tansuofunc()
+        finally:
+            action.screenshot, action.touch, action.click_and_verify, action.alarm = sv_k1
+
+        assert k1_st['idx'] == 19, f'未完整走完单轮流程: idx={k1_st["idx"]}, logs={k1_st["logs"][-8:]}'
+        assert k1_st['alarms'] == [2], k1_st['alarms']
+        assert any('自动切换至「困难」' in m or '点击切换至「困难」' in m for m in k1_st['logs']), k1_st['logs']
+        assert any('进入困28探索：第 1/1 轮' in m for m in k1_st['logs']), k1_st['logs']
+        assert any('调头向左继续寻怪' in m for m in k1_st['logs']), k1_st['logs']
+        assert any('发现首领面灵气，优先发起挑战' in m for m in k1_st['logs']), k1_st['logs']
+        walk_right = [p for idx, p in k1_st['touches'] if idx == 7]
+        walk_left = [p for idx, p in k1_st['touches'] if idx == 8]
+        assert walk_right and walk_right[0][0] > 750, f'首次巡逻应向右: {walk_right}'
+        assert walk_left and 260 < walk_left[0][0] < 450, f'撞墙折返应向左且避开左侧图标: {walk_left}'
+        ok('困28完整单轮回放（庭院→切困难→打怪→撞墙折返→首领→双箱→达上限停机）')
+
+        # 4. 突破券满 30/30 自动联动个人突破（k28_auto_grtp=True vs False 对比）
+        if os.path.isdir(gr_dir_k28):
+            gr_board_4 = cv2.cvtColor(
+                cv2.imread(os.path.join(gr_dir_k28, 'screenshot_20261211_012214.png')),
+                cv2.COLOR_BGR2RGB,
+            )
+            gr_jg = cv2.cvtColor(
+                cv2.imread(os.path.join(gr_dir_k28, 'screenshot_20261211_012309.png')),
+                cv2.COLOR_BGR2RGB,
+            )
+            gr_win = k28_frames[6]
+            gr_rew = cv2.cvtColor(
+                cv2.imread(os.path.join(gr_dir_k28, 'screenshot_20261211_012259.png')),
+                cv2.COLOR_BGR2RGB,
+            )
+            # 合成个人突破 0/30 与大地图 0/30
+            gr_board_0 = gr_board_4.copy()
+            gr_board_0[16:36, 1020:1042] = gr_board_0[16:36, 1068:1090]
+            assert Worker._read_grtp_tickets(gr_board_0, k28_imgs) == 0
+
+            # 4a. k28_auto_grtp=True: 详情页 30/30 → 返回大地图 30/30 → 点结界突破 → 个人突破打1场至 0/30 → 点红X关闭返回大地图(2/30) → 进28章点探索(count=1) → 达上限停机
+            link_frames = [
+                detail_30,       # 0: 详情页检测到 30/30 → 点左上返回大地图
+                world_30,        # 1: 大地图检测到 30/30 → 点底栏「结界突破」
+                gr_board_4,      # 2: 进入个人突破九宫格（4/30）→ 点结界卡
+                gr_jg,           # 3: 弹出进攻弹窗 → 点进攻
+                gr_win,          # 4: 个人突破胜利
+                gr_rew,          # 5: 个人突破达摩奖励
+                gr_board_0,      # 6: 突破券归零 0/30 → _grtp_loop 返回 'zero_tickets' → 点红X关闭
+                k28_frames[1],   # 7: 回到探索大地图（2/30）→ 点第二十八章
+                k28_frames[2],   # 8: 进入第二十八章详情页 → 点探索（count=1）
+                k28_frames[17],  # 9: 模拟刷完返回大地图 → count=1 == cishu_max=1 报警停机
+            ]
+            lk_st = {'idx': 0, 'touches': [], 'cavs': [], 'alarms': [], 'logs': []}
+
+            def lk_shot(tid):
+                return link_frames[min(lk_st['idx'], len(link_frames) - 1)].copy()
+
+            def lk_touch(pos, tid):
+                i = lk_st['idx']
+                lk_st['touches'].append((i, list(pos)))
+                if i == 2:
+                    lk_st['idx'] = 3   # 点结界卡弹出进攻弹窗
+                elif i == 3:
+                    lk_st['idx'] = 4   # 点进攻进入战斗/胜利
+                elif i == 6:
+                    lk_st['idx'] = 7   # 点红X关闭结界突破返回大地图
+
+            def lk_cav(pos, tid, ref, roi=None, **kw):
+                i = lk_st['idx']
+                lk_st['cavs'].append((i, list(pos)))
+                if i < len(link_frames) - 1:
+                    lk_st['idx'] = i + 1
+                return True
+
+            w_lk = Worker(0)
+            w_lk.cishu_max = 1
+            w_lk.k28_auto_grtp = True
+            w_lk.grtp_retreat_count = 4
+            w_lk.isRunning = True
+            w_lk.imgs = k28_imgs
+            w_lk.message_output = lambda m: lk_st['logs'].append(m)
+            w_lk.sleep_fast = lambda t=0: not w_lk.isRunning
+            sv_lk = (action.screenshot, action.touch, action.click_and_verify, action.alarm)
+            action.screenshot = lk_shot
+            action.touch = lk_touch
+            action.click_and_verify = lk_cav
+            action.alarm = lambda n=1: lk_st['alarms'].append(n)
+            try:
+                w_lk.tansuofunc()
+            finally:
+                action.screenshot, action.touch, action.click_and_verify, action.alarm = sv_lk
+
+            assert lk_st['idx'] == 9, f'满票联动未完整闭环: idx={lk_st["idx"]}, logs={lk_st["logs"][-10:]}'
+            assert lk_st['alarms'] == [2], f'联动清完后不应中途报警，仅在最终达上限报警1次: {lk_st["alarms"]}'
+            assert any('详情页检测到突破券已满（30/30）' in m for m in lk_st['logs']), lk_st['logs']
+            assert any('探索大地图检测到突破券已满（30/30）' in m for m in lk_st['logs']), lk_st['logs']
+            assert any('个人突破联动启动' in m for m in lk_st['logs']), lk_st['logs']
+            assert any('个人突破券已清完（0/30），关闭结界突破返回继续刷困28' in m for m in lk_st['logs']), lk_st['logs']
+            assert any('进入困28探索：第 1/1 轮' in m for m in lk_st['logs']), lk_st['logs']
+            close_x_clicks = [p for idx, p in lk_st['touches'] if idx == 6]
+            assert close_x_clicks and abs(close_x_clicks[0][0] - 1072) <= 25 and abs(close_x_clicks[0][1] - 118) <= 25, close_x_clicks
+            ok('困28满票 30/30 自动清个人突破→红X关闭返回→续刷困28端到端闭环校验')
+
+            # 4b. k28_auto_grtp=False: 同样在 30/30 下应直接忽略突破，继续进第二十八章刷困28
+            off_frames = [world_30, detail_30, k28_frames[17]]
+            off_st = {'idx': 0, 'cavs': [], 'alarms': [], 'logs': []}
+
+            def off_shot(tid):
+                return off_frames[min(off_st['idx'], len(off_frames) - 1)].copy()
+
+            def off_cav(pos, tid, ref, roi=None, **kw):
+                i = off_st['idx']
+                off_st['cavs'].append((i, list(pos)))
+                if i < len(off_frames) - 1:
+                    off_st['idx'] = i + 1
+                return True
+
+            w_off = Worker(0)
+            w_off.cishu_max = 1
+            w_off.k28_auto_grtp = False
+            w_off.isRunning = True
+            w_off.imgs = k28_imgs
+            w_off.message_output = lambda m: off_st['logs'].append(m)
+            w_off.sleep_fast = lambda t=0: not w_off.isRunning
+            sv_off = (action.screenshot, action.click_and_verify, action.alarm)
+            action.screenshot = off_shot
+            action.click_and_verify = off_cav
+            action.alarm = lambda n=1: off_st['alarms'].append(n)
+            try:
+                w_off.tansuofunc()
+            finally:
+                action.screenshot, action.click_and_verify, action.alarm = sv_off
+
+            assert off_st['idx'] == 2 and off_st['alarms'] == [2], off_st
+            assert not any('结界突破' in m for m in off_st['logs']), off_st['logs']
+            assert any('进入困28探索：第 1/1 轮' in m for m in off_st['logs']), off_st['logs']
+            ok('困28关闭「满票清突破」开关后 30/30 直刷困28校验')
+
+        # 5. 异常边界校验：大地图28章未露面自动上滑 + 误入他章详情页自动返回 + 3连败停机
+        # 5a. 大地图28章被遮挡时自动上滑右侧列表
+        world_no28 = k28_frames[1].copy()
+        world_no28[395:445, 935:1110] = 30
+        sw_st = {'swipes': [], 'logs': [], 'calls': 0}
+
+        def sw_shot(tid):
+            sw_st['calls'] += 1
+            if sw_st['calls'] >= 3:
+                return k28_frames[1].copy()
+            return world_no28.copy()
+
+        w_sw = Worker(0)
+        w_sw.cishu_max = 1
+        w_sw.k28_auto_grtp = False
+        w_sw.isRunning = True
+        w_sw.imgs = k28_imgs
+        w_sw.message_output = lambda m: sw_st['logs'].append(m)
+        w_sw.sleep_fast = lambda t=0: not w_sw.isRunning
+        sv_sw = (action.screenshot, action.swipe, action.click_and_verify, action.alarm)
+        action.screenshot = sw_shot
+        action.swipe = lambda pos, tid, dy, duration=None: sw_st['swipes'].append((list(pos), dy))
+        action.click_and_verify = lambda pos, tid, ref, **kw: setattr(w_sw, 'isRunning', False) or True
+        action.alarm = lambda n=1: None
+        try:
+            w_sw.tansuofunc()
+        finally:
+            action.screenshot, action.swipe, action.click_and_verify, action.alarm = sv_sw
+        assert sw_st['swipes'] and sw_st['swipes'][0][1] > 0, sw_st
+        assert any('上滑寻找第二十八章' in m for m in sw_st['logs']), sw_st['logs']
+        assert any('探索大地图点击：第二十八章' in m for m in sw_st['logs']), sw_st['logs']
+
+        # 5b. 误入非第二十八章详情页自动点返回
+        other_ch = k28_frames[2].copy()
+        other_ch[5:55, 120:300] = 20
+        oc_st = {'idx': 0, 'cavs': [], 'logs': []}
+
+        def oc_shot(tid):
+            return (other_ch if oc_st['idx'] == 0 else k28_frames[1]).copy()
+
+        def oc_cav(pos, tid, ref, roi=None, **kw):
+            oc_st['cavs'].append(list(pos))
+            oc_st['idx'] = 1
+            return True
+
+        w_oc = Worker(0)
+        w_oc.cishu_max = 1
+        w_oc.k28_auto_grtp = False
+        w_oc.isRunning = True
+        w_oc.imgs = k28_imgs
+        w_oc.message_output = lambda m: oc_st['logs'].append(m)
+        w_oc.sleep_fast = lambda t=0: not w_oc.isRunning
+        sv_oc = (action.screenshot, action.click_and_verify, action.alarm)
+        action.screenshot = oc_shot
+        action.click_and_verify = lambda pos, tid, ref, **kw: (
+            oc_cav(pos, tid, ref) if oc_st['idx'] == 0 else setattr(w_oc, 'isRunning', False) or True
+        )
+        action.alarm = lambda n=1: None
+        try:
+            w_oc.tansuofunc()
+        finally:
+            action.screenshot, action.click_and_verify, action.alarm = sv_oc
+        assert oc_st['cavs'] and oc_st['cavs'][0][0] < 80 and oc_st['cavs'][0][1] < 80, oc_st
+        assert any('非第二十八章，返回探索大地图重选' in m for m in oc_st['logs']), oc_st['logs']
+        ok('困28大地图自动上滑寻章与误入他章自动返回校验')
 
     print(f'\n全部 {len(PASS)} 项测试通过')
 

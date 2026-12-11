@@ -203,6 +203,59 @@
             </layout>
            </item>
            <item>
+            <widget class="QWidget" name="panel_k28_grtp">
+             <layout class="QHBoxLayout" name="k28GrtpRow">
+              <property name="spacing">
+               <number>6</number>
+              </property>
+              <property name="leftMargin">
+               <number>0</number>
+              </property>
+              <property name="topMargin">
+               <number>2</number>
+              </property>
+              <property name="rightMargin">
+               <number>0</number>
+              </property>
+              <property name="bottomMargin">
+               <number>0</number>
+              </property>
+              <item>
+               <widget class="QLabel" name="label_k28_grtp">
+                <property name="sizePolicy">
+                 <sizepolicy hsizetype="Maximum" vsizetype="Preferred">
+                  <horstretch>0</horstretch>
+                  <verstretch>0</verstretch>
+                 </sizepolicy>
+                </property>
+                <property name="toolTip">
+                 <string>突破券满 30/30 时是否自动切换至结界突破→个人突破清票，清完后自动继续刷困28</string>
+                </property>
+                <property name="text">
+                 <string>满票清突破</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QPushButton" name="btn_k28_auto_grtp">
+                <property name="toolTip">
+                 <string>点击切换：开启后突破券满 30/30 自动清个人突破并续刷困28；关闭后仅刷困28（运行中也可切换）</string>
+                </property>
+                <property name="text">
+                 <string>● 开启 · 自动清突破</string>
+                </property>
+                <property name="checkable">
+                 <bool>true</bool>
+                </property>
+                <property name="checked">
+                 <bool>true</bool>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
             <widget class="QWidget" name="panel_retreat">
              <layout class="QHBoxLayout" name="retreatRow">
               <property name="spacing">
