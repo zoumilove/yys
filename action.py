@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import cv2
@@ -54,6 +55,7 @@ _raw_fail = {}                # serial → 原始帧截图连续失败次数（�
 _sock_fail = {}               # serial → ADB直连Socket连续失败次数（≥3 次后该设备回退 subprocess）
 _gray_tpl_cache = {}          # id(模板RGB) → (模板RGB引用, 灰度模板)，避免每帧重复转灰度
 _last_verify_frame = {}       # thread_id → click_and_verify 确认生效时的那帧画面（供 wait_gone 复用）
+_screencap_sem = threading.Semaphore(3)  # 多开并发抓帧闸门：限制同时最多 3 路 screencap，抑制内存尖峰与 ADB/SurfaceFlinger 拥堵
 
 
 def init_thread_variable(nthread):
@@ -366,11 +368,14 @@ def connect_ports(log=print):
         pass
 
     # 1. MuMu 端口（16384起+32共42个实例 + 老版7555）：只要 netstat 发现监听或确认为 MuMu 即连接
-    mumu_ports = set(range(16384, 16384 + 32 * 42, 32)) | {7555}
-    candidates = _netstat_candidates(mumu_ports)
+    # 若已检测到 MuMu 12 原生端口(>=16384)，跳过老版兼容转发端口 7555，避免同一台 MuMu 重复出现
+    mumu12_ports = set(range(16384, 16384 + 32 * 42, 32))
+    candidates = _netstat_candidates(mumu12_ports)
+    if not candidates:
+        candidates = _netstat_candidates({7555})
     if not candidates and ADB_IS_MUMU:
         log('netstat未发现监听端口，全量扫描MuMu端口...')
-        candidates = [('127.0.0.1', p) for p in sorted(mumu_ports)]
+        candidates = [('127.0.0.1', p) for p in sorted(mumu12_ports | {7555})]
     connected = False
     if candidates:
         if len(candidates) > 5:
@@ -403,8 +408,9 @@ def connect_ports(log=print):
             log('提示：请在MuMu模拟器 设置→其他 中开启"ADB调试"，并确保模拟器已启动')
 
     # 2. 雷电高序号实例补连（标准 adb 默认仅自动扫描 5554~5584，超出范围的奇端口通过 netstat 补连）
+    # MuMu 环境下跳过雷电端口补连，避免误连兼容端口
     ld_extra_ports = set(range(5585, 5755, 2))
-    ld_extra = _netstat_candidates(ld_extra_ports)
+    ld_extra = [] if ADB_IS_MUMU else _netstat_candidates(ld_extra_ports)
     if ld_extra:
         existing = set()
         try:
@@ -461,10 +467,23 @@ def _refresh_mumu_titles():
         if not isinstance(item, dict):
             continue
         name = str(item.get('name') or '').strip()
+        if not name:
+            continue
         port = item.get('adb_port')
-        if name and isinstance(port, int) and port > 0:
+        if isinstance(port, int) and port > 0:
             _device_titles[f'127.0.0.1:{port}'] = name
             _device_titles[f'localhost:{port}'] = name
+        idx_raw = item.get('index')
+        try:
+            idx = int(idx_raw) if idx_raw is not None else None
+        except (TypeError, ValueError):
+            idx = None
+        if idx is not None and idx >= 0:
+            std_port = 16384 + idx * 32
+            _device_titles.setdefault(f'127.0.0.1:{std_port}', name)
+            _device_titles.setdefault(f'localhost:{std_port}', name)
+            if ADB_IS_MUMU:
+                _device_titles.setdefault(f'emulator-{5554 + idx * 2}', name)
 
 
 def _refresh_device_titles():
@@ -566,20 +585,37 @@ def list_devices(log=print):
     if abnormal:
         log('提示：以下设备未就绪（启动中或离线），就绪后可重新点击连接：' + ', '.join(abnormal))
 
-    # 去重：若同一模拟器同时存在 emulator-<even> 与 127.0.0.1:<even+1>，保留 emulator-<even>
+    # 去重：
+    # 1) 雷电模拟器同时存在 emulator-<even> 与 127.0.0.1:<even+1> → 保留 emulator-<even>
+    # 2) MuMu 12 同时暴露原生端口 127.0.0.1:(16384+idx*32) 与兼容别名 emulator-(5554+idx*2) / 127.0.0.1:7555
+    #    → 过滤重复的兼容别名与 7555，仅保留原生 127.0.0.1:(16384+idx*32) 端口
     emu_ports = {
         int(s[9:]) for s in raw_online
         if s.startswith('emulator-') and s[9:].isdigit()
+    }
+    mumu12_indices = {
+        (p - 16384) // 32
+        for s in raw_online
+        for p in (device_port(s),)
+        if p is not None and p >= 16384 and (p - 16384) % 32 == 0
     }
     devices = []
     seen = set()
     for serial in raw_online:
         if serial in seen:
             continue
+        p = device_port(serial)
+        if mumu12_indices and p is not None:
+            # 存在 MuMu 12 原生端口时跳过老版 7555 转发别名
+            if p == 7555:
+                continue
+            # MuMu 环境下同时暴露的 emulator-(5554+idx*2) / 127.0.0.1:(5555+idx*2) 为原生 16384+idx*32 兼容别名，去重保留原生端口
+            if ADB_IS_MUMU and 5554 <= p <= 5754 and ((p - 5554) // 2) in mumu12_indices:
+                continue
         host, sep, port_str = serial.rpartition(':')
         if sep and host in ('127.0.0.1', 'localhost') and port_str.isdigit():
-            p = int(port_str)
-            if (p - 1) in emu_ports:
+            port_num = int(port_str)
+            if (port_num - 1) in emu_ports:
                 continue
         seen.add(serial)
         devices.append(serial)
@@ -600,7 +636,7 @@ def device_short_name(serial):
     if p is not None:
         if 5554 <= p <= 5754:
             idx = (p - 5554) // 2 + 1
-            return f'雷电{idx}'
+            return f'MuMu{idx}' if ADB_IS_MUMU else f'雷电{idx}'
         if p == 7555:
             return 'MuMu'
         if p >= 16384 and (p - 16384) % 32 == 0:
@@ -655,6 +691,7 @@ def reset_resolution(thread_id):
                        shell=False, timeout=10, **_subprocess_kwargs())
     except Exception:
         msgs.append('重置分辨率命令执行失败')
+    _last_verify_frame.pop(thread_id, None)
     devices_tab[thread_id] = None
     msgs.append('已断开连接')
     return msgs
@@ -708,13 +745,13 @@ def _adb_sock_exchange(serial, service, timeout=5.0):
             s.sendall(f'{len(payload):04x}'.encode('ascii') + payload)
             if _recv_exact(s, 4) != b'OKAY':
                 return None
-        chunks = []
+        buf = bytearray()
         while True:
             chunk = s.recv(262144)
             if not chunk:
                 break
-            chunks.append(chunk)
-        return b''.join(chunks)
+            buf.extend(chunk)
+        return buf
     except Exception:
         return None
     finally:
@@ -729,7 +766,7 @@ def _parse_raw_screencap(out, to_rgb=False):
     """解析 Android screencap 原始帧（12/16 字节头 + RGBA_8888），返回 BGR 或 RGB ndarray；非法返回 None"""
     if not out or len(out) < 16:
         return None
-    w, h, fmt = (int(v) for v in np.frombuffer(out[:12], np.uint32))
+    w, h, fmt = (int(v) for v in np.frombuffer(out, np.uint32, count=3))
     n = w * h * 4
     hdr = len(out) - n
     # 头部：老版本12字节(w,h,format)，Android 9+ 16字节(多 colorspace)；format 1 = RGBA_8888
@@ -813,16 +850,17 @@ def screenshot(thread_id):
     serial = _get_device(thread_id)
     if not serial:
         return None
-    if _sock_fail.get(serial, 0) < 3:
-        rgb = _adb_sock_screenshot(serial)
-        if rgb is not None:
-            _sock_fail[serial] = 0
-            return rgb
-        _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
-    screen = _adb_screenshot(serial)
-    if screen is None:
-        return None
-    return cv2.cvtColor(screen, cv2.COLOR_BGR2RGB)
+    with _screencap_sem:
+        if _sock_fail.get(serial, 0) < 3:
+            rgb = _adb_sock_screenshot(serial)
+            if rgb is not None:
+                _sock_fail[serial] = 0
+                return rgb
+            _sock_fail[serial] = _sock_fail.get(serial, 0) + 1
+        screen = _adb_screenshot(serial)
+        if screen is None:
+            return None
+        return cv2.cvtColor(screen, cv2.COLOR_BGR2RGB)
 
 
 # ============================================================
@@ -1275,15 +1313,14 @@ def touch(pos, thread_id):
             pass
 
 
-def swipe(pos, thread_id, dy, duration=None):
-    """模拟器屏幕滑动（ADB）：dy>0 手指上滑（列表下滚），dy<0 手指下滑（列表上滚）。
-    duration: 可选滑动耗时（毫秒），增大时长可避免列表惯性飞滚；None 沿用旧默认行为。"""
+def swipe_xy(p1, p2, thread_id, duration=None):
+    """模拟器任意两点滑动（ADB）：从 p1=(x0,y0) 滑到 p2=(x1,y1)。
+    duration: 可选滑动耗时（毫秒）；None 沿用系统默认时长。"""
     serial = _get_device(thread_id)
     if not serial:
         return
-    x, y = int(pos[0]), int(pos[1])
-    x1 = x
-    y1 = max(1, y - int(dy))
+    x, y = int(p1[0]), int(p1[1])
+    x1, y1 = max(1, int(p2[0])), max(1, int(p2[1]))
     ms = max(50, int(duration)) if duration is not None else None
     if _sock_fail.get(serial, 0) < 3:
         if ms is not None:
@@ -1319,3 +1356,10 @@ def swipe(pos, thread_id, dy, duration=None):
         subprocess.run(comm, shell=False, timeout=10, **invis)
     except Exception:
         pass
+
+
+def swipe(pos, thread_id, dy, duration=None):
+    """模拟器屏幕纵向滑动（ADB）：dy>0 手指上滑（列表下滚），dy<0 手指下滑（列表上滚）。
+    duration: 可选滑动耗时（毫秒），增大时长可避免列表惯性飞滚；None 沿用旧默认行为。"""
+    x, y = int(pos[0]), int(pos[1])
+    swipe_xy((x, y), (x, max(1, y - int(dy))), thread_id, duration=duration)

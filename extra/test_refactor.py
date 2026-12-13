@@ -278,7 +278,8 @@ def main():
     worker = Worker(0)
     descs = [f['description'] for f in worker.func]
     assert descs == ['0 屏幕截图并保存', '1 寮突', '2 个人突破', '3 御魂/御灵/活动爬塔',
-                     '4 探索困28单刷', '5 契灵单刷', '6 六道之门(净佛刹)', '7 牌中幻境', '8 罪狱试炼'], descs
+                     '4 探索困28单刷', '5 契灵单刷', '6 六道之门(净佛刹)', '7 新号自动主线剧情',
+                     '8 牌中幻境', '9 罪狱试炼'], descs
     assert worker.func[4]['retreat_default'] == 4 and worker.func[4]['auto_grtp_default'] is True
     assert not hasattr(Worker, 'TansuoMode') and not hasattr(Worker, '_tansuo_loop')
     got = []
@@ -1957,6 +1958,72 @@ def main():
         assert not any('脚本停止' in m for m in em_st['logs']), em_st['logs']
         ok('寮突列表刷新防误停与空视口向上回滚探查校验')
 
+        # 10. 整个寮“已攻破”场景校验：有可击破结界时继续击破（不误判暗色遮罩），全破无可击破时自动停止
+        if 'screenshot_20261213_223708.png' in lt_frames:
+            lb_frame = lt_frames['screenshot_20261213_223708.png']
+            assert 'lt_liao_broken' in lt_imgs, '缺少 lt_liao_broken 模板'
+            assert action.locate(lb_frame, lt_imgs['lt_liao_broken'], 0, multiscale=False), '应命中整个寮已攻破印章'
+            assert not action.locate(lt_frames['screenshot_20261207_234230.png'], lt_imgs['lt_liao_broken'], 0, multiscale=False)
+            c_lb = Worker._parse_liaotu_cards(lb_frame, lt_imgs)
+            assert len(c_lb) == 8, f'应解析出 8 张卡片: {len(c_lb)}'
+            assert [c['is_broken'] for c in c_lb] == [False, False, False, False, True, True, True, True], [
+                (c['col'], c['cy'], c['is_broken']) for c in c_lb
+            ]
+
+            # 10a. 仍有 4 个可击破结界：不能误判为暗色遮罩，应选中左上第 1 张未击破结界继续攻打
+            lb_go_st = {'touches': [], 'logs': []}
+            w_lt7 = Worker(0)
+            w_lt7.cishu_max = 5
+            w_lt7.isRunning = True
+            w_lt7.imgs = lt_imgs
+            w_lt7.message_output = lambda m: lb_go_st['logs'].append(m)
+            w_lt7.sleep_fast = lambda t=0: not w_lt7.isRunning
+
+            def _lt7_touch(pos, tid):
+                lb_go_st['touches'].append(list(pos))
+                w_lt7.isRunning = False
+
+            sv_lt7 = (action.screenshot, action.touch)
+            action.screenshot = lambda tid: lb_frame.copy()
+            action.touch = _lt7_touch
+            try:
+                w_lt7.liaotufunc()
+            finally:
+                action.screenshot, action.touch = sv_lt7
+            assert len(lb_go_st['touches']) == 1, lb_go_st
+            assert 400 < lb_go_st['touches'][0][0] < 640 and 130 < lb_go_st['touches'][0][1] < 240, lb_go_st
+            assert not any('暗色弹窗遮罩' in m or '脚本停止' in m for m in lb_go_st['logs']), lb_go_st['logs']
+
+            # 10b. 整个寮全部突破（8/8 均已破）：不下滑浪费时间，直接蜂鸣停止
+            all_brk_frame = lb_frame.copy()
+            # 将下半区 2 行已击破卡片(y=360..596)复制到上半区(y=124..360)模拟全寮已破
+            all_brk_frame[124:360, 370:960] = lb_frame[360:596, 370:960]
+            c_all_brk = Worker._parse_liaotu_cards(all_brk_frame, lt_imgs)
+            assert len(c_all_brk) == 8 and all(c['is_broken'] for c in c_all_brk), [
+                (c['cy'], c['is_broken']) for c in c_all_brk
+            ]
+            lb_stop_st = {'touches': [], 'swipes': [], 'alarms': 0, 'logs': []}
+            w_lt8 = Worker(0)
+            w_lt8.cishu_max = 5
+            w_lt8.isRunning = True
+            w_lt8.imgs = lt_imgs
+            w_lt8.message_output = lambda m: lb_stop_st['logs'].append(m)
+            w_lt8.sleep_fast = lambda t=0: not w_lt8.isRunning
+
+            sv_lt8 = (action.screenshot, action.touch, action.swipe, action.alarm, action.save_diag)
+            action.screenshot = lambda tid: all_brk_frame.copy()
+            action.touch = lambda pos, tid: lb_stop_st['touches'].append(list(pos))
+            action.swipe = lambda pos, tid, dy, duration=None: lb_stop_st['swipes'].append((pos, dy))
+            action.alarm = lambda n: lb_stop_st.__setitem__('alarms', lb_stop_st['alarms'] + n)
+            action.save_diag = lambda *a, **k: 'mock_all_broken.png'
+            try:
+                w_lt8.liaotufunc()
+            finally:
+                action.screenshot, action.touch, action.swipe, action.alarm, action.save_diag = sv_lt8
+            assert not lb_stop_st['touches'] and not lb_stop_st['swipes'], lb_stop_st
+            assert lb_stop_st['alarms'] >= 2 and any('整个寮已攻破' in m and '脚本停止' in m for m in lb_stop_st['logs']), lb_stop_st
+            ok('寮突整个寮已攻破：有可击破继续打 + 全破自动停机校验')
+
     # ============================================================
     # 牌中幻境专项测试（基于 yys/pzhj 全部 32 张真实截图）
     # ============================================================
@@ -1975,7 +2042,7 @@ def main():
         # 1. Worker.func 注册 + 全部 32 张截图模板正负分离度校验
         w_reg = Worker(0)
         pz_entry = next((f for f in w_reg.func if '牌中幻境' in f['description']), None)
-        assert pz_entry is not None and pz_entry['count_default'] == 100, w_reg.func
+        assert pz_entry is not None and pz_entry['count_default'] == 240, w_reg.func
         pz_expected_top = {
             'screenshot_20261211_005553.png': 'pz_entry_tingyuan',
             'screenshot_20261211_005617.png': 'pz_entry_main',
@@ -2703,6 +2770,26 @@ def main():
         action.subprocess.run = lambda *a, **k: _DevOut()
         devs_parsed = action.list_devices(log=lambda _: None)
         assert devs_parsed == ['emulator-5554', 'emulator-5564', '127.0.0.1:16384'], devs_parsed
+
+        # MuMu 12 兼容别名去重：16640..16864 同时出现 emulator-5570..5584 与 7555 时，去重仅留 8 个原生端口且不误标为雷电
+        sv_is_mumu = action.ADB_IS_MUMU
+        try:
+            action.ADB_IS_MUMU = True
+            class _MuMu12Out:
+                stdout = (
+                    b'List of devices attached\r\n'
+                    b'127.0.0.1:7555\tdevice\r\n'
+                    b'127.0.0.1:16640\tdevice\r\n'
+                    b'127.0.0.1:16672\tdevice\r\n'
+                    b'emulator-5570\tdevice\r\n'
+                    b'emulator-5572\tdevice\r\n'
+                )
+            action.subprocess.run = lambda *a, **k: _MuMu12Out()
+            mumu_devs = action.list_devices(log=lambda _: None)
+            assert mumu_devs == ['127.0.0.1:16640', '127.0.0.1:16672'], mumu_devs
+            assert action.device_short_name('emulator-5570') == 'MuMu9'
+        finally:
+            action.ADB_IS_MUMU = sv_is_mumu
     finally:
         action._device_titles.clear()
         action._device_titles.update(sv_titles)
@@ -2813,40 +2900,41 @@ def main():
             k28_frames[3],   # 4: 副本小怪 → 进战
             k28_frames[6],   # 5: 胜利 → 点空白
             k28_frames[7],   # 6: 达摩奖励 → 点空白回 main
-            k28_frames[26],  # 7: 走廊右尽头无怪（第1次向右撞墙，背景无变化→自动调头向左）
-            k28_frames[26],  # 8: 向左迈步 → 切到帧 27
-            k28_frames[27],  # 9: 发现左侧遗漏小怪 → 进战
-            k28_frames[13],  # 10: 达摩奖励 → 回 main
-            k28_frames[28],  # 11: 首领出现横幅 → 原地短等
-            k28_frames[11],  # 12: 首领+小怪同屏 → 优先打 BOSS
-            k28_frames[12],  # 13: 胜利
-            k28_frames[13],  # 14: 达摩奖励 → 回 main
-            k28_frames[30],  # 15: 场内宝箱 #1
-            k28_frames[31],  # 16: 获得奖励弹窗 #1
-            k28_frames[34],  # 17: 场内宝箱 #2
-            k28_frames[33],  # 18: 获得奖励弹窗 #2
-            k28_frames[17],  # 19: 退回大地图（count=1 == cishu_max=1 → 报警停机）
+            k28_frames[26],  # 7: 走廊右尽头无怪（第1次向右：低帧差暂不掉头，继续向右确认）
+            k28_frames[26],  # 8: 走廊右尽头无怪（第2次向右确认撞墙→调头向左）
+            k28_frames[26],  # 9: 向左回扫一步 → 切到帧 27
+            k28_frames[27],  # 10: 发现左侧遗漏小怪 → 进战（同时自动重置主方向为向右）
+            k28_frames[13],  # 11: 达摩奖励 → 回 main
+            k28_frames[28],  # 12: 首领出现横幅 → 原地短等
+            k28_frames[11],  # 13: 首领+小怪同屏 → 优先打 BOSS
+            k28_frames[12],  # 14: 胜利
+            k28_frames[13],  # 15: 达摩奖励 → 回 main
+            k28_frames[30],  # 16: 场内宝箱 #1
+            k28_frames[31],  # 17: 获得奖励弹窗 #1
+            k28_frames[34],  # 18: 场内宝箱 #2
+            k28_frames[33],  # 19: 获得奖励弹窗 #2
+            k28_frames[17],  # 20: 退回大地图（count=1 == cishu_max=1 → 报警停机）
         ]
         k1_st = {'idx': 0, 'touches': [], 'cavs': [], 'alarms': [], 'logs': [], 'banner_seen': 0}
 
         def k1_shot(tid):
             i = min(k1_st['idx'], len(seq_frames) - 1)
-            if i == 11:
+            if i == 12:
                 k1_st['banner_seen'] += 1
                 if k1_st['banner_seen'] >= 2:
-                    k1_st['idx'] = 12
-                    i = 12
+                    k1_st['idx'] = 13
+                    i = 13
             return seq_frames[i].copy()
 
         def k1_touch(pos, tid):
             i = k1_st['idx']
             k1_st['touches'].append((i, list(pos)))
             if i == 7:
-                # 首次向右撞墙：不切换画面（令 after_scr 与 prev_scr 帧差为 0 触发撞墙调头），推到 idx=8
-                k1_st['idx'] = 8
+                k1_st['idx'] = 8   # 第 1 次撞墙不掉头，继续第 2 次向右确认
             elif i == 8:
-                # 第二次向左移动：露出左侧小怪（帧 27）
-                k1_st['idx'] = 9
+                k1_st['idx'] = 9   # 第 2 次确认撞墙→调头向左
+            elif i == 9:
+                k1_st['idx'] = 10  # 向左回扫露出遗漏小怪（帧 27）
 
         def k1_cav(pos, tid, ref, roi=None, **kw):
             i = k1_st['idx']
@@ -2872,16 +2960,18 @@ def main():
         finally:
             action.screenshot, action.touch, action.click_and_verify, action.alarm = sv_k1
 
-        assert k1_st['idx'] == 19, f'未完整走完单轮流程: idx={k1_st["idx"]}, logs={k1_st["logs"][-8:]}'
+        assert k1_st['idx'] == 20, f'未完整走完单轮流程: idx={k1_st["idx"]}, logs={k1_st["logs"][-8:]}'
         assert k1_st['alarms'] == [2], k1_st['alarms']
         assert any('自动切换至「困难」' in m or '点击切换至「困难」' in m for m in k1_st['logs']), k1_st['logs']
         assert any('进入困28探索：第 1/1 轮' in m for m in k1_st['logs']), k1_st['logs']
         assert any('调头向左继续寻怪' in m for m in k1_st['logs']), k1_st['logs']
         assert any('发现首领面灵气，优先发起挑战' in m for m in k1_st['logs']), k1_st['logs']
-        walk_right = [p for idx, p in k1_st['touches'] if idx == 7]
-        walk_left = [p for idx, p in k1_st['touches'] if idx == 8]
-        assert walk_right and walk_right[0][0] > 750, f'首次巡逻应向右: {walk_right}'
-        assert walk_left and 260 < walk_left[0][0] < 450, f'撞墙折返应向左且避开左侧图标: {walk_left}'
+        walk_right_1 = [p for idx, p in k1_st['touches'] if idx == 7]
+        walk_right_2 = [p for idx, p in k1_st['touches'] if idx == 8]
+        walk_left = [p for idx, p in k1_st['touches'] if idx == 9]
+        assert walk_right_1 and walk_right_1[0][0] > 900, f'首次巡逻应靠右大步推进: {walk_right_1}'
+        assert walk_right_2 and walk_right_2[0][0] > 900, f'单次低帧差不应误掉头，第2次仍应向右: {walk_right_2}'
+        assert walk_left and 260 < walk_left[0][0] < 400, f'连续2次确认撞墙后才应向左回扫: {walk_left}'
         ok('困28完整单轮回放（庭院→切困难→打怪→撞墙折返→首领→双箱→达上限停机）')
 
         # 4. 突破券满 30/30 自动联动个人突破（k28_auto_grtp=True vs False 对比）
@@ -3068,6 +3158,315 @@ def main():
         assert oc_st['cavs'] and oc_st['cavs'][0][0] < 80 and oc_st['cavs'][0][1] < 80, oc_st
         assert any('非第二十八章，返回探索大地图重选' in m for m in oc_st['logs']), oc_st['logs']
         ok('困28大地图自动上滑寻章与误入他章自动返回校验')
+
+        # 6. 未锁定「固定阵容」图标变更时 k28_map_anchor 仍稳定命中 + 点移动小怪未进战不误卡 battle
+        unlocked_corridor = k28_frames[26].copy()
+        unlocked_corridor[568:615, 768:814] = 45  # 覆盖左侧挂锁图标模拟未锁阵容态
+        assert action.locate(unlocked_corridor, k28_imgs['k28_map_anchor'], 0, multiscale=False), (
+            '未锁定「固定阵容」时 k28_map_anchor 仍应稳定识别'
+        )
+        miss_st = {'clicks': 0, 'logs': [], 'entered': False}
+
+        def miss_shot(tid):
+            if not miss_st['entered']:
+                return k28_frames[3].copy()  # 始终停在走廊（模拟第 1 次点偏未进战）
+            return k28_frames[6].copy()      # 第 2 次点中进入战斗胜利页
+
+        def miss_cav(pos, tid, ref, roi=None, **kw):
+            miss_st['clicks'] += 1
+            if miss_st['clicks'] == 1:
+                assert kw.get('retries') == 0, f'点移动小怪不应盲目重试旧坐标: {kw}'
+                assert roi == (795, 555, 145, 75), f'点移动小怪应验证静态锚点区: {roi}'
+                return False  # 第 1 次未进战
+            if miss_st['clicks'] == 2:
+                miss_st['entered'] = True
+                return True   # 第 2 次进战
+            w_miss.isRunning = False
+            return True
+
+        w_miss = Worker(0)
+        w_miss.cishu_max = 1
+        w_miss.k28_auto_grtp = False
+        w_miss.isRunning = True
+        w_miss.imgs = k28_imgs
+        w_miss.message_output = lambda m: miss_st['logs'].append(m)
+        w_miss.sleep_fast = lambda t=0: not w_miss.isRunning
+        sv_miss = (action.screenshot, action.click_and_verify, action.alarm)
+        action.screenshot = miss_shot
+        action.click_and_verify = miss_cav
+        action.alarm = lambda n=1: None
+        try:
+            w_miss.tansuofunc()
+        finally:
+            action.screenshot, action.click_and_verify, action.alarm = sv_miss
+        assert miss_st['clicks'] >= 3, miss_st
+        assert any('未进入战斗（目标可能移位），重新定位' in m for m in miss_st['logs']), miss_st['logs']
+        ok('困28未锁阵容锚点识别与点怪未进战防卡死重定位校验')
+
+    # ---- OOM 瞬时自愈与零拷贝 bytearray 抓帧缓冲校验 ----
+    raw_ba = bytearray(np.array([4, 2, 1, 0], dtype=np.uint32).tobytes() + bytes([10, 20, 30, 255] * 8))
+    parsed_ba = action._parse_raw_screencap(raw_ba, to_rgb=True)
+    assert isinstance(parsed_ba, np.ndarray) and parsed_ba.shape == (2, 4, 3), parsed_ba
+    oom_st = {'calls': 0, 'matched': 0, 'logs': []}
+
+    class _OomWorker:
+        thread_id = 0
+        game_name = 'yys'
+        isRunning = True
+        imgs = {'btn': [np.full((12, 12, 3), 200, dtype=np.uint8), 0.8, 'btn', None]}
+        def message_output(self, m): oom_st['logs'].append(m)
+        def sleep_fast(self, t=0): return not self.isRunning
+
+    w_oom = _OomWorker()
+    fsm_oom = TaskFSM(w_oom)
+    ok_frame = np.full((30, 30, 3), 200, dtype=np.uint8)
+    ok_frame[0:5, 0:5] = 10
+
+    def oom_shot(tid):
+        oom_st['calls'] += 1
+        if oom_st['calls'] == 1:
+            raise MemoryError('simulated transient OOM')
+        if oom_st['calls'] == 2:
+            raise cv2.error('OpenCV(-4:Insufficient memory) Failed to allocate')
+        return ok_frame
+
+    def oom_match(f, name, pts, h, w, score):
+        oom_st['matched'] += 1
+        f.stop('OOM自愈后恢复正常')
+        return True
+
+    sv_oom = action.screenshot
+    action.screenshot = oom_shot
+    try:
+        fsm_oom.add_state('s', targets=['btn'], on_match=oom_match, verify=False)
+        fsm_oom.run('s', 5)
+    finally:
+        action.screenshot = sv_oom
+    assert oom_st['matched'] == 1 and any('系统内存紧张' in m for m in oom_st['logs']), oom_st
+    ok('FSM 瞬时 OOM 自动回收重试与 bytearray 抓帧解析校验')
+
+    # ---- 连续失败熔断停止当前实例校验（连续截图失败 / 连续点击未生效 / 连续 OOM） ----
+    # 1) 连续截图失败达上限自动停机
+    sf_logs = []
+    w_sf = _OomWorker()
+    w_sf.message_output = lambda m: sf_logs.append(m)
+    fsm_sf = TaskFSM(w_sf)
+    fsm_sf.max_shot_fails = 3
+    sv_sf = action.screenshot
+    action.screenshot = lambda tid: None
+    try:
+        fsm_sf.add_state('s', targets=['btn'], verify=False)
+        fsm_sf.run('s', 5)
+    finally:
+        action.screenshot = sv_sf
+    assert any('连续截图失败 3 次' in m and '当前实例停止运行' in m for m in sf_logs), sf_logs
+
+    # 2) 连续点击未生效达上限自动停机
+    cf_logs = []
+    w_cf = _OomWorker()
+    w_cf.message_output = lambda m: cf_logs.append(m)
+    fsm_cf = TaskFSM(w_cf)
+    fsm_cf.max_click_fails = 3
+    sv_cf = (action.screenshot, action.click_and_verify, action.save_diag)
+    action.screenshot = lambda tid: ok_frame
+    action.click_and_verify = lambda *a, **k: False
+    action.save_diag = lambda *a, **k: 'mock_diag.png'
+    try:
+        fsm_cf.add_state('s', targets=['btn'], verify=True)
+        fsm_cf.run('s', 5)
+    finally:
+        action.screenshot, action.click_and_verify, action.save_diag = sv_cf
+    assert any('连续 3 次点击 btn 未生效' in m and '当前实例停止运行' in m for m in cf_logs), cf_logs
+
+    # 3) 连续 OOM 达上限温和停机（不刷 traceback）
+    om_logs = []
+    w_om = _OomWorker()
+    w_om.message_output = lambda m: om_logs.append(m)
+    fsm_om = TaskFSM(w_om)
+    fsm_om.max_oom_fails = 3
+    sv_om = action.screenshot
+    def always_oom(tid):
+        raise MemoryError('persistent OOM')
+    action.screenshot = always_oom
+    try:
+        fsm_om.add_state('s', targets=['btn'], verify=False)
+        fsm_om.run('s', 5)
+    finally:
+        action.screenshot = sv_om
+    assert any('系统内存持续不足（连续 3 次），当前实例停止运行' in m for m in om_logs), om_logs
+    assert not any('Traceback' in m for m in om_logs), om_logs
+    ok('连续截图/点击/OOM 失败熔断停止当前实例校验')
+
+    # ============================================================
+    # 新号自动主线剧情专项测试（基于 yys/xspng 全部 129 张真实截图）
+    # ============================================================
+    xs_dir = os.path.join(ROOT, 'yys', 'xspng')
+    if os.path.isdir(xs_dir):
+        xs_imgs = action.load_imgs('yys')
+        xs_files = sorted(f for f in os.listdir(xs_dir) if f.endswith('.png'))
+        assert len(xs_files) >= 129, len(xs_files)
+
+        # 1. 菜单注册与 23 个 xs_* 模板加载校验
+        w_xs = Worker(0)
+        w_xs.imgs = xs_imgs
+        xs_entry = next((f for f in w_xs.func if '新号自动主线剧情' in f['description']), None)
+        assert xs_entry is not None and xs_entry['count_default'] == 'inf', w_xs.func
+        xs_required_tpls = [
+            'xs_close_personal', 'xs_cutscene_confirm', 'xs_cutscene_skip', 'xs_dialog_skip', 'xs_summon_ok',
+            'xs_xiaobai_tip', 'xs_new_feature', 'xs_quest_done', 'xs_unlock_close', 'xs_churu_close',
+            'xs_churu_back', 'xs_borrow_page', 'xs_deploy_all', 'xs_borrow_card', 'xs_deployed_sword',
+            'xs_tingyuan_tansuo', 'xs_tansuo_btn', 'xs_explore_anchor',
+            'xs_tut_basic_skill', 'xs_tut_select_enemy',
+            'xs_summon_talisman', 'xs_summon_talisman2', 'xs_zhunbei',
+            'xs_icon_fight', 'xs_icon_eye', 'xs_icon_question', 'xs_icon_dot',
+            'xs_battle_manual', 'xs_battle_auto', 'xs_battle_x1',
+            'xs_guide_fan', 'xs_guide_fan_battle',
+        ]
+        for tn in xs_required_tpls:
+            assert tn in xs_imgs, f'缺少模板: {tn}'
+        ok('新号主线剧情菜单注册与 23 个 xs_* 模板加载校验')
+
+        # 2. 全量 129 帧决策分布校验（折扇 14/14、画符 2/2、抽卡确定 3/3、过场、战斗双轨）
+        xs_frames = [
+            cv2.cvtColor(
+                cv2.imdecode(np.fromfile(os.path.join(xs_dir, fn), np.uint8), cv2.IMREAD_COLOR),
+                cv2.COLOR_BGR2RGB,
+            )
+            for fn in xs_files
+        ]
+        fan_expected = {8, 13, 15, 16, 18, 22, 40, 43, 49, 54, 56, 57, 70, 114}
+        locked_manual_idxs = {17, 19, 64, 65, 66, 67, 71, 72, 73, 93, 94, 95, 96}
+        xs_decisions = {}
+        for idx, rgb in enumerate(xs_frames[:131]):
+            ctx = {'manual_try_ts': 0.0, 'x1_try_ts': 0.0, 'idle_no_match': 1, 'guhuoniao_deployed': True}
+            if idx in locked_manual_idxs:
+                ctx['manual_try_ts'] = 100.0
+                ctx['x1_try_ts'] = 100.0
+                now = 102.0
+            else:
+                now = 100.0
+            xs_decisions[idx] = w_xs._decide_newbie_action(rgb, ctx, now=now)
+
+        fan_hits = {i for i, d in xs_decisions.items() if d['kind'] in ('xs_guide_fan', 'xs_guide_fan_battle')}
+        assert fan_hits == fan_expected, f'折扇命中集合不符: got={sorted(fan_hits)} exp={sorted(fan_expected)}'
+        assert xs_decisions[45]['action'] == 'swipe' and xs_decisions[51]['action'] == 'swipe'
+        for sidx in (47, 52, 55):
+            assert xs_decisions[sidx]['kind'] == 'xs_summon_ok' and xs_decisions[sidx]['pos'][0] < 520, xs_decisions[sidx]
+        for cidx in (24, 86, 108):
+            assert xs_decisions[cidx]['kind'] == 'xs_cutscene_skip', (cidx, xs_decisions[cidx])
+        for cidx in (25, 87, 109):
+            assert xs_decisions[cidx]['kind'] == 'xs_cutscene_confirm', (cidx, xs_decisions[cidx])
+        assert xs_decisions[11]['kind'] == 'xs_tut_basic_skill' and xs_decisions[11]['pos'] == (908, 588)
+        assert xs_decisions[12]['kind'] == 'xs_tut_select_enemy' and xs_decisions[12]['pos'] == (695, 185)
+        assert xs_decisions[115]['kind'] == 'xs_churu_close'
+        assert xs_decisions[116]['kind'] == 'xs_churu_back' and xs_decisions[116]['pos'] == (38, 36)
+        assert xs_decisions[122]['kind'] == 'xs_zhunbei'
+        assert xs_decisions[123]['kind'] == 'xs_battle_manual' and xs_decisions[124]['kind'] == 'xs_battle_manual'
+        assert xs_decisions[125]['kind'] == 'xs_battle_x1'
+        assert xs_decisions[126]['action'] == 'wait' and xs_decisions[126]['kind'] == 'xs_battle_auto'
+        assert xs_decisions[127]['kind'] == 'lt_reward'
+        if len(xs_frames) >= 131:
+            assert xs_decisions[129]['kind'] == 'xs_close_personal', xs_decisions[129]
+            assert xs_decisions[130]['kind'] == 'xs_new_feature', xs_decisions[130]
+        for midx in (19, 71, 72, 73, 93, 94, 95, 96):
+            assert xs_decisions[midx]['kind'] == 'xs_manual_attack', (midx, xs_decisions[midx])
+        for didx in (17, 64, 65, 66, 67):
+            assert xs_decisions[didx]['kind'] == 'xs_tut_dark_tip', (didx, xs_decisions[didx])
+        ok('新号主线剧情 129 张真实截图全量决策分布校验（折扇14/14+画符+战斗双轨）')
+
+        # 3. 端到端 FSM 流程回放（画符 -> 确定 -> 展开配置 -> 拖上姑获鸟 -> 准备 -> 切自动 -> 切2倍速 -> 结算计次停止）
+        fn_map = {fn: fr for fn, fr in zip(xs_files, xs_frames)}
+        seq_frames = [
+            xs_frames[45],
+            xs_frames[47],
+            fn_map.get('screenshot_20261214_002644.png', xs_frames[122]),
+            fn_map.get('screenshot_20261214_002648.png', xs_frames[122]),
+            fn_map.get('screenshot_20261214_002652.png', xs_frames[122]),
+            xs_frames[124],
+            xs_frames[125],
+            xs_frames[127],
+        ]
+        e2e_st = {'idx': 0, 'touches': [], 'swipes': [], 'logs': []}
+        w_e2e = Worker(0)
+        w_e2e.cishu_max = 1
+        w_e2e.isRunning = True
+        w_e2e.imgs = xs_imgs
+        w_e2e.message_output = lambda m: e2e_st['logs'].append(m)
+        w_e2e.sleep_fast = lambda t=0: not w_e2e.isRunning
+
+        sv_e2e = (action.screenshot, action.touch, action.swipe_xy)
+        def mock_xs_shot(tid):
+            i = min(e2e_st['idx'], len(seq_frames) - 1)
+            e2e_st['idx'] += 1
+            return seq_frames[i].copy()
+        action.screenshot = mock_xs_shot
+        action.touch = lambda pos, tid: e2e_st['touches'].append(list(pos))
+        action.swipe_xy = lambda p1, p2, tid, duration=None: e2e_st['swipes'].append((p1, p2, duration))
+        try:
+            w_e2e.aotoNewbiePlot_func()
+        finally:
+            action.screenshot, action.touch, action.swipe_xy = sv_e2e
+        assert len(e2e_st['swipes']) == 2, e2e_st
+        assert len(e2e_st['touches']) == 6, e2e_st
+        assert any('已完成目标 1 场战斗' in m for m in e2e_st['logs']), e2e_st['logs']
+        # 校验 7 级解锁红叉、借鸟折扇优先于返回、唤妖借处自动标记需上阵姑获鸟
+        if 'screenshot_20261214_002526.png' in fn_map:
+            d_ulk = w_xs._decide_newbie_action(fn_map['screenshot_20261214_002526.png'], {'idle_no_match': 0}, now=100.0)
+            assert d_ulk['kind'] == 'xs_unlock_close', d_ulk
+            d_fan3 = w_xs._decide_newbie_action(fn_map['screenshot_20261214_002545.png'], {'idle_no_match': 0}, now=100.0)
+            assert d_fan3['kind'] == 'xs_guide_fan', d_fan3
+            br_ctx = {'idle_no_match': 0, 'need_deploy_guhuoniao': False}
+            d_br = w_xs._decide_newbie_action(fn_map['screenshot_20261214_002556.png'], br_ctx, now=100.0)
+            assert d_br['kind'] == 'xs_churu_back' and br_ctx['need_deploy_guhuoniao'] is True, (d_br, br_ctx)
+        # 校验主线等级受限 -> 庭院点探索 -> 大地图上滑选最新章 -> 详情页进本 -> 走廊打小怪/首领 -> 退回庭院
+        if 'screenshot_20261214_003045.png' in fn_map:
+            ex_ctx = {'idle_no_match': 0, 'world_scrolled': False, 'just_finished_explore': False}
+            d_ty = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003045.png'], ex_ctx, now=100.0)
+            assert d_ty['kind'] == 'xs_tingyuan_tansuo', d_ty
+            d_w1 = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003054.png'], ex_ctx, now=100.0)
+            assert d_w1['action'] == 'swipe' and d_w1['kind'] == 'xs_world_scroll_latest', d_w1
+            d_w2 = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003101.png'], ex_ctx, now=100.0)
+            assert d_w2['kind'] == 'xs_world_latest_ch' and 420 <= d_w2['pos'][1] <= 470, d_w2
+            d_dt = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003106.png'], ex_ctx, now=100.0)
+            assert d_dt['kind'] == 'xs_tansuo_btn', d_dt
+            d_m = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003143.png'], ex_ctx, now=100.0)
+            assert d_m['kind'] == 'xs_explore_monster', d_m
+            d_b = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003229.png'], ex_ctx, now=100.0)
+            assert d_b['kind'] == 'xs_explore_boss' and ex_ctx['just_finished_explore'] is True, (d_b, ex_ctx)
+            d_dt2 = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003247.png'], ex_ctx, now=100.0)
+            assert d_dt2['kind'] == 'xs_detail_back_world', d_dt2
+            d_w3 = w_xs._decide_newbie_action(fn_map['screenshot_20261214_003054.png'], ex_ctx, now=100.0)
+            assert d_w3['kind'] == 'xs_world_back_courtyard' and ex_ctx['just_finished_explore'] is False, (d_w3, ex_ctx)
+        ok('新号主线剧情 FSM 端到端链路回放校验（画符->确定->7级借鸟上阵->准备->自动->2倍速->结算+探索升级闭环）')
+
+        # 4. 暗夜低对比度屋檐误匹配过滤 + 左贴边(x<50)真气泡识别 + 同点连点屏蔽防卡死
+        dot_tpl = xs_imgs['xs_icon_dot'][0]
+        dh, dw = dot_tpl.shape[:2]
+        synth = np.full((640, 1136, 3), 20, dtype=np.uint8)
+        # 在 (444, 149) 贴一个暗淡低对比度版本（模拟暗夜屋檐误匹配）
+        dim_dot = np.clip((dot_tpl.astype(np.float32) * 0.25 + 15), 0, 255).astype(np.uint8)
+        synth[149 - dh // 2:149 - dh // 2 + dh, 444 - dw // 2:444 - dw // 2 + dw] = dim_dot
+        # 仅暗淡屋檐时不应命中 xs_icon_dot
+        d_dim = w_xs._decide_newbie_action(synth, {'manual_try_ts': 0.0, 'x1_try_ts': 0.0, 'idle_no_match': 1, 'bad_spots': []}, now=100.0)
+        assert d_dim['kind'] != 'xs_icon_dot', d_dim
+        # 在最左边缘 x=22 贴上真实高亮「…」气泡，应跳过暗屋檐直接命中左边缘
+        synth[250 - dh // 2:250 - dh // 2 + dh, 22 - dw // 2:22 - dw // 2 + dw] = dot_tpl
+        d_edge = w_xs._decide_newbie_action(synth, {'manual_try_ts': 0.0, 'x1_try_ts': 0.0, 'idle_no_match': 0, 'bad_spots': []}, now=100.0)
+        assert d_edge['kind'] == 'xs_icon_dot' and d_edge['pos'][0] < 50, d_edge
+        # 屏蔽该左边缘点位后，不再重复点击该点
+        d_blk = w_xs._decide_newbie_action(
+            synth,
+            {'manual_try_ts': 0.0, 'x1_try_ts': 0.0, 'idle_no_match': 1,
+             'bad_spots': [('xs_icon_dot', d_edge['pos'][0], d_edge['pos'][1], 120.0)]},
+            now=100.0,
+        )
+        assert d_blk['kind'] != 'xs_icon_dot', d_blk
+        # 最右边缘 x=1118..1136 仅露出左 18px 的半裁切「..」气泡应直接命中点击
+        half_r = np.full((640, 1136, 3), 20, dtype=np.uint8)
+        half_r[266:266 + dh, 1118:1136] = dot_tpl[:, :18]
+        d_hr = w_xs._decide_newbie_action(half_r, {'manual_try_ts': 0.0, 'x1_try_ts': 0.0, 'idle_no_match': 0, 'bad_spots': []}, now=100.0)
+        assert d_hr['kind'] == 'xs_icon_dot' and d_hr['pos'][0] >= 1118, d_hr
+        ok('新号主线剧情暗夜屋檐低对比度过滤 + 贴边/半裁切气泡识别 + 同点屏蔽防卡死校验')
 
     print(f'\n全部 {len(PASS)} 项测试通过')
 

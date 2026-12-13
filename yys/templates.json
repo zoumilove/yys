@@ -341,6 +341,15 @@
       200
     ]
   },
+  "lt_liao_broken": {
+    "threshold": 0.78,
+    "roi": [
+      155,
+      130,
+      150,
+      105
+    ]
+  },
   "pz_entry_tingyuan": {
     "threshold": 0.84,
     "roi": [
@@ -540,11 +549,11 @@
     ]
   },
   "k28_map_anchor": {
-    "threshold": 0.85,
+    "threshold": 0.8,
     "roi": [
-      760,
+      795,
       555,
-      180,
+      145,
       75
     ]
   },
@@ -582,6 +591,288 @@
       240,
       380,
       150
+    ]
+  },
+  "xs_cutscene_confirm": {
+    "threshold": 0.78,
+    "roi": [
+      580,
+      380,
+      220,
+      75
+    ]
+  },
+  "xs_close_personal": {
+    "threshold": 0.8,
+    "roi": [
+      290,
+      490,
+      260,
+      105
+    ]
+  },
+  "xs_cutscene_skip": {
+    "threshold": 0.8,
+    "roi": [
+      1030,
+      15,
+      95,
+      70
+    ]
+  },
+  "xs_dialog_skip": {
+    "threshold": 0.84,
+    "roi": [
+      730,
+      482,
+      95,
+      55
+    ]
+  },
+  "xs_summon_ok": {
+    "threshold": 0.8,
+    "roi": [
+      345,
+      535,
+      200,
+      80
+    ]
+  },
+  "xs_xiaobai_tip": {
+    "threshold": 0.88,
+    "roi": [
+      240,
+      195,
+      200,
+      220
+    ]
+  },
+  "xs_new_feature": {
+    "threshold": 0.8,
+    "roi": [
+      445,
+      355,
+      250,
+      55
+    ]
+  },
+  "xs_quest_done": {
+    "threshold": 0.82,
+    "roi": [
+      445,
+      515,
+      250,
+      95
+    ]
+  },
+  "xs_churu_close": {
+    "threshold": 0.84,
+    "roi": [
+      1040,
+      55,
+      85,
+      85
+    ]
+  },
+  "xs_churu_back": {
+    "threshold": 0.82,
+    "roi": [
+      0,
+      0,
+      240,
+      75
+    ]
+  },
+  "xs_unlock_close": {
+    "threshold": 0.8,
+    "roi": [
+      990,
+      45,
+      100,
+      80
+    ]
+  },
+  "xs_borrow_page": {
+    "threshold": 0.8,
+    "roi": [
+      180,
+      68,
+      320,
+      75
+    ]
+  },
+  "xs_deploy_all": {
+    "threshold": 0.8,
+    "roi": [
+      10,
+      540,
+      110,
+      90
+    ]
+  },
+  "xs_borrow_card": {
+    "threshold": 0.8,
+    "roi": [
+      220,
+      442,
+      600,
+      85
+    ]
+  },
+  "xs_deployed_sword": {
+    "threshold": 0.72,
+    "roi": [
+      250,
+      442,
+      600,
+      52
+    ]
+  },
+  "xs_tingyuan_tansuo": {
+    "threshold": 0.65,
+    "roi": [
+      580,
+      165,
+      160,
+      130
+    ]
+  },
+  "xs_tansuo_btn": {
+    "threshold": 0.8,
+    "roi": [
+      825,
+      480,
+      160,
+      145
+    ]
+  },
+  "xs_explore_anchor": {
+    "threshold": 0.8,
+    "roi": [
+      890,
+      560,
+      190,
+      75
+    ]
+  },
+  "xs_tut_basic_skill": {
+    "threshold": 0.82,
+    "roi": [
+      710,
+      310,
+      340,
+      120
+    ]
+  },
+  "xs_tut_select_enemy": {
+    "threshold": 0.82,
+    "roi": [
+      420,
+      290,
+      300,
+      100
+    ]
+  },
+  "xs_summon_talisman": {
+    "threshold": 0.9,
+    "roi": [
+      485,
+      20,
+      180,
+      155
+    ]
+  },
+  "xs_summon_talisman2": {
+    "threshold": 0.85,
+    "roi": [
+      475,
+      30,
+      180,
+      155
+    ]
+  },
+  "xs_zhunbei": {
+    "threshold": 0.82,
+    "roi": [
+      945,
+      465,
+      175,
+      165
+    ]
+  },
+  "xs_icon_fight": {
+    "threshold": 0.86,
+    "roi": [
+      0,
+      80,
+      1136,
+      480
+    ]
+  },
+  "xs_icon_eye": {
+    "threshold": 0.84,
+    "roi": [
+      0,
+      80,
+      1136,
+      480
+    ]
+  },
+  "xs_icon_question": {
+    "threshold": 0.86,
+    "roi": [
+      0,
+      80,
+      1136,
+      480
+    ]
+  },
+  "xs_icon_dot": {
+    "threshold": 0.78,
+    "roi": [
+      0,
+      80,
+      1136,
+      480
+    ]
+  },
+  "xs_battle_manual": {
+    "threshold": 0.78,
+    "roi": [
+      5,
+      535,
+      115,
+      105
+    ]
+  },
+  "xs_battle_auto": {
+    "threshold": 0.78,
+    "roi": [
+      5,
+      535,
+      115,
+      105
+    ]
+  },
+  "xs_battle_x1": {
+    "threshold": 0.76,
+    "roi": [
+      70,
+      505,
+      80,
+      75
+    ]
+  },
+  "xs_guide_fan": {
+    "threshold": 0.55
+  },
+  "xs_guide_fan_battle": {
+    "threshold": 0.78,
+    "roi": [
+      820,
+      520,
+      316,
+      120
     ]
   }
 }

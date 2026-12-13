@@ -647,6 +647,7 @@ class MainWindow(QMainWindow):
             page.pushButton_clear.clicked.connect(partial(self.click_clear, thread_id=i))
             page.pushButton_restart.clicked.connect(partial(self.click_restart, thread_id=i))
             page.listWidget.currentItemChanged.connect(partial(self.click_list, thread_id=i))
+            page.textBrowser.document().setMaximumBlockCount(1000)
             page.textBrowser.textChanged.connect(partial(self.text_changed, thread_id=i))
 
             # 快捷次数按钮
